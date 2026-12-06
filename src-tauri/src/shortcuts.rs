@@ -100,9 +100,20 @@ pub struct Runtime {
     status: Mutex<Status>,
     gate: tokio::sync::Mutex<()>,
     changing: AtomicBool,
-    capture_until: Mutex<Option<Instant>>,
+    stopping: AtomicBool,
+    capture: Mutex<Option<Capture>>,
     pressed: Mutex<HashSet<u32>>,
     refetching: AtomicBool,
+}
+struct Capture {
+    session_id: String,
+    until: Instant,
+}
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CapturedShortcut<'a> {
+    session_id: &'a str,
+    shortcut: &'a str,
 }
 #[derive(Clone)]
 struct Entry {
@@ -263,6 +274,24 @@ fn registered_plan(status: &Status) -> Vec<Entry> {
         })
         .collect()
 }
+
+fn actual_bindings(
+    preferred: &[Entry],
+    fallback: &[Entry],
+    registered: impl Fn(Shortcut) -> bool,
+) -> BTreeMap<Action, String> {
+    let mut keys = HashSet::new();
+    let mut actions = BTreeMap::new();
+    for entry in preferred.iter().chain(fallback) {
+        if registered(entry.key)
+            && !actions.contains_key(&entry.action)
+            && keys.insert(entry.key.id())
+        {
+            actions.insert(entry.action, entry.text.clone());
+        }
+    }
+    actions
+}
 pub fn snapshot(app: &AppHandle) -> Status {
     app.state::<Runtime>()
         .status
@@ -386,6 +415,21 @@ pub async fn save_shortcuts(app: AppHandle, config: Config) -> Result<Status, St
     let _gate = state.gate.lock().await;
     let config = normalize(config)?;
     let new = plan(&config)?;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ui = app.clone();
+    // 与退出注销排在同一 UI 队列，退出后不再出现迟到的注册。
+    app.run_on_main_thread(move || {
+        let _ = tx.send(apply_config(&ui, config, new));
+    })
+    .map_err(|error| error.to_string())?;
+    rx.await.map_err(|error| error.to_string())?
+}
+
+fn apply_config(app: &AppHandle, config: Config, new: Vec<Entry>) -> Result<Status, String> {
+    let state = app.state::<Runtime>();
+    if state.stopping.load(Ordering::SeqCst) {
+        return Err("软件正在退出，无法应用快捷键".into());
+    }
     let old = registered_plan(&snapshot(&app));
     state.changing.store(true, Ordering::SeqCst);
     let result = replace(&Native(&app), &old, &new, || {
@@ -400,15 +444,12 @@ pub async fn save_shortcuts(app: AppHandle, config: Config) -> Result<Status, St
         status.errors.clear();
     }
     // 注册失败或回滚失败都按实际注册结果发布，不能把配置当作已生效状态。
-    status.active.clear();
-    for e in old.iter().chain(&new) {
-        if app.global_shortcut().is_registered(e.key) {
-            status.active.entry(e.action).or_insert(e.text.clone());
-        }
-    }
-    if result.is_ok() {
-        status.active = new.iter().map(|e| (e.action, e.text.clone())).collect();
-    }
+    status.active = if result.is_ok() {
+        actual_bindings(&new, &[], |key| app.global_shortcut().is_registered(key))
+    } else {
+        // 失败时旧键仍属于旧操作；不能让新方案用同一键覆盖旧操作。
+        actual_bindings(&old, &new, |key| app.global_shortcut().is_registered(key))
+    };
     if let Err(error) = &result {
         eprintln!("[快捷键] 保存失败：{error}");
     }
@@ -419,32 +460,82 @@ pub async fn save_shortcuts(app: AppHandle, config: Config) -> Result<Status, St
     notify(&app);
     result.map(|_| snapshot(&app))
 }
+
+pub fn shutdown(app: &AppHandle) {
+    let Some(state) = app.try_state::<Runtime>() else {
+        return;
+    };
+    if state.stopping.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    state.changing.store(true, Ordering::SeqCst);
+    *state.capture.lock().unwrap() = None;
+    state.pressed.lock().unwrap().clear();
+    // 逐项尝试，某一项注销失败也继续释放其余组合键。
+    for entry in registered_plan(&snapshot(app)) {
+        if let Err(error) = Native(app).unregister(entry.key) {
+            eprintln!("[快捷键] 退出时注销 {} 失败：{error}", entry.text);
+        }
+    }
+    // 同时回收保存失败时可能留下、但未进入活动映射的注册。
+    if let Err(error) = app.global_shortcut().unregister_all() {
+        eprintln!("[快捷键] 退出时清理剩余注册失败：{error}");
+    }
+    state.status.lock().unwrap().active.clear();
+    println!("[快捷键] 已注销全部全局快捷键");
+}
 #[tauri::command]
 pub fn set_shortcut_capture(
     app: AppHandle,
     window: tauri::WebviewWindow,
     enabled: bool,
+    session_id: String,
 ) -> Result<(), String> {
     if window.label() != "settings" {
         return Err("只允许在设置中录入快捷键".into());
     }
-    *app.state::<Runtime>().capture_until.lock().unwrap() =
-        enabled.then(|| Instant::now() + Duration::from_secs(30));
+    if app.state::<Runtime>().stopping.load(Ordering::SeqCst) {
+        return Err("软件正在退出".into());
+    }
+    let state = app.state::<Runtime>();
+    let mut capture = state.capture.lock().unwrap();
+    if enabled {
+        *capture = Some(Capture {
+            session_id,
+            until: Instant::now() + Duration::from_secs(30),
+        });
+    } else if capture
+        .as_ref()
+        .is_some_and(|value| value.session_id == session_id)
+    {
+        *capture = None;
+    }
     Ok(())
 }
 pub fn handle(app: &AppHandle, key: &Shortcut, event: tauri_plugin_global_shortcut::ShortcutEvent) {
     let Some(state) = app.try_state::<Runtime>() else {
         return;
     };
-    let mut pressed = state.pressed.lock().unwrap();
-    if event.state == ShortcutState::Released {
-        pressed.remove(&key.id());
+    if state.stopping.load(Ordering::SeqCst) || state.changing.load(Ordering::SeqCst) {
         return;
     }
-    if state.changing.load(Ordering::SeqCst) || !pressed.insert(key.id()) {
+    // Windows 的 MOD_NOREPEAT 已抑制长按连发。其 Released 由轮询补发，
+    // 不能再用它去阻挡快速的第二次独立按下，否则会吞键。
+    #[cfg(not(windows))]
+    {
+        let mut pressed = state.pressed.lock().unwrap();
+        if event.state == ShortcutState::Released {
+            pressed.remove(&key.id());
+            return;
+        }
+        if !pressed.insert(key.id()) {
+            return;
+        }
+        drop(pressed);
+    }
+    if event.state != ShortcutState::Pressed {
         return;
     }
-    drop(pressed);
     let status = snapshot(app);
     let Some((&action, text)) = status
         .active
@@ -453,13 +544,26 @@ pub fn handle(app: &AppHandle, key: &Shortcut, event: tauri_plugin_global_shortc
     else {
         return;
     };
-    if state
-        .capture_until
+    let captured_session = state
+        .capture
         .lock()
         .unwrap()
-        .is_some_and(|deadline| Instant::now() < deadline)
-    {
-        let _ = app.emit_to("settings", "shortcut-captured", text);
+        .as_ref()
+        .filter(|capture| Instant::now() < capture.until)
+        .map(|capture| capture.session_id.clone());
+    if let Some(session_id) = captured_session.filter(|_| {
+        app.get_webview_window("settings").is_some_and(|window| {
+            window.is_visible().unwrap_or(false) && window.is_focused().unwrap_or(false)
+        })
+    }) {
+        let _ = app.emit_to(
+            "settings",
+            "shortcut-captured",
+            CapturedShortcut {
+                session_id: &session_id,
+                shortcut: text,
+            },
+        );
         return;
     }
     let app = app.clone();
@@ -477,6 +581,9 @@ pub fn handle(app: &AppHandle, key: &Shortcut, event: tauri_plugin_global_shortc
 }
 #[tauri::command]
 pub async fn execute_action(app: AppHandle, action: Action) -> Result<(), String> {
+    if app.state::<Runtime>().stopping.load(Ordering::SeqCst) {
+        return Err("软件正在退出".into());
+    }
     match action {
         Action::PlayPause => crate::media::smtc::play_pause().await,
         Action::PrevTrack => crate::media::smtc::prev_track().await,
@@ -506,6 +613,10 @@ pub async fn execute_action(app: AppHandle, action: Action) -> Result<(), String
             let (tx, rx) = tokio::sync::oneshot::channel();
             let ui = app.clone();
             app.run_on_main_thread(move || {
+                if ui.state::<Runtime>().stopping.load(Ordering::SeqCst) {
+                    let _ = tx.send(Err("软件正在退出".into()));
+                    return;
+                }
                 let _ = tx.send(match action {
                     Action::ToggleVisibility => crate::toggle_lyrics_visibility(&ui),
                     Action::ToggleLock => {
@@ -619,5 +730,40 @@ mod tests {
         c.bindings[1].shortcut = key;
         replace(&r, &old, &plan(&c).unwrap(), || Ok(())).unwrap();
         assert_eq!(r.keys.borrow().len(), 2);
+    }
+
+    #[test]
+    fn failed_reassignment_keeps_old_action_and_one_action_per_key() {
+        let registry = Fake::default();
+        let mut config = Config::default();
+        config.enabled = true;
+        config.bindings[1].enabled = true;
+        let old = plan(&config).unwrap();
+        registry.register(old[0].key).unwrap();
+        config.bindings[0].enabled = true;
+        config.bindings[0].shortcut = old[0].text.clone();
+        config.bindings[1].shortcut = "Ctrl+Alt+J".into();
+        let new = plan(&config).unwrap();
+        registry.occupied.borrow_mut().insert(new[1].key.id());
+        assert!(replace(&registry, &old, &new, || Ok(())).is_err());
+        let actual = actual_bindings(&old, &new, |key| registry.keys.borrow().contains(&key.id()));
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual.get(&Action::ToggleLock), Some(&old[0].text));
+        assert!(!actual.contains_key(&Action::ToggleVisibility));
+    }
+
+    #[test]
+    fn successful_key_exchange_uses_new_actions_only() {
+        let mut config = enabled();
+        config.bindings[1].enabled = true;
+        let old = plan(&config).unwrap();
+        config.bindings.swap(0, 1);
+        let key = config.bindings[0].shortcut.clone();
+        config.bindings[0].shortcut = config.bindings[1].shortcut.clone();
+        config.bindings[1].shortcut = key;
+        let new = plan(&config).unwrap();
+        let active = actual_bindings(&new, &[], |_| true);
+        assert_eq!(active.get(&Action::ToggleLock), Some(&old[0].text));
+        assert_eq!(active.get(&Action::ToggleVisibility), Some(&old[1].text));
     }
 }

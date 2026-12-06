@@ -536,15 +536,15 @@ fn apply_window_lock(
         .ok_or_else(|| "找不到歌词主窗口".to_string())?;
     if locked {
         position_unlock_window(app)?;
-        main.set_ignore_cursor_events(true)
+        window_stack::set_cursor_passthrough(&main, true)
             .map_err(|error| format!("启用鼠标穿透失败: {error}"))?;
         if let Err(error) = window_stack::sync(app) {
-            let _ = main.set_ignore_cursor_events(false);
+            let _ = window_stack::set_cursor_passthrough(&main, false);
             return Err(format!("同步解锁窗口层级失败: {error}"));
         }
     } else {
         window_stack::hide_unlock(app)?;
-        main.set_ignore_cursor_events(false)
+        window_stack::set_cursor_passthrough(&main, false)
             .map_err(|error| format!("关闭鼠标穿透失败: {error}"))?;
     }
 
@@ -727,18 +727,24 @@ fn toggle_lyrics_visibility(app: &AppHandle) -> Result<(), String> {
 }
 
 fn show_lyrics_window(app: &AppHandle, focus: bool) -> Result<(), String> {
+    // 显示与窗口样式必须在同一 UI 任务内修改，避免框架可见状态与 HWND 脱节。
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ui = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(show_lyrics_window_on_main_thread(&ui, focus));
+    })
+    .map_err(|error| error.to_string())?;
+    rx.recv_timeout(Duration::from_secs(5))
+        .map_err(|error| format!("显示歌词窗口失败: {error}"))?
+}
+
+fn show_lyrics_window_on_main_thread(app: &AppHandle, focus: bool) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
     if focus {
         window.show().map_err(|e| e.to_string())?;
         window.set_focus().map_err(|e| e.to_string())?;
     } else {
-        #[cfg(windows)]
-        unsafe {
-            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
-            let _ = ShowWindow(window.hwnd().map_err(|e| e.to_string())?, SW_SHOWNOACTIVATE);
-        }
-        #[cfg(not(windows))]
-        window.show().map_err(|e| e.to_string())?;
+        window_stack::show_without_activation(&window)?;
     }
     if app.try_state::<WindowLockState>().is_none() {
         return Ok(());
@@ -1145,6 +1151,15 @@ pub fn run() {
             lyrics::pool_management::resolve_pool_apple_music_id,
             lyrics::pool_management::open_lyrics_pool_editor,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                EXIT_REQUESTED.store(true, Ordering::SeqCst);
+                shortcuts::shutdown(app);
+            }
+        });
 }

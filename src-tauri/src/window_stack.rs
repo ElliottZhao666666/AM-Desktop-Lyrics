@@ -5,6 +5,46 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
+// 仅在 UI 线程调用。必须经过 Tauri show() 更新 Tao 的 VISIBLE 标记；
+// 直接 ShowWindow 虽能显示 HWND，下次改变鼠标穿透等样式时仍会被框架隐藏。
+pub fn show_without_activation(window: &tauri::WebviewWindow) -> Result<(), String> {
+    without_activation(window, || window.show().map_err(|error| error.to_string()))
+}
+
+pub fn set_cursor_passthrough(window: &tauri::WebviewWindow, ignored: bool) -> Result<(), String> {
+    // Tao 修改窗口样式时也会调用 SW_SHOW，因此锁定/解锁同样要禁止激活。
+    without_activation(window, || {
+        window
+            .set_ignore_cursor_events(ignored)
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn without_activation<T>(
+    window: &tauri::WebviewWindow,
+    operation: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_NOACTIVATE,
+        };
+        let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+        let mask = WS_EX_NOACTIVATE.0 as isize;
+        unsafe {
+            let original = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            // 只在显示瞬间禁止激活，不改变窗口后续点击/拖动的可交互性。
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, original | mask);
+            let result = operation();
+            let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (current & !mask) | (original & mask));
+            result
+        }
+    }
+    #[cfg(not(windows))]
+    operation()
+}
+
 pub fn follow_pointer(
     window: &tauri::WebviewWindow,
     expected: tauri::PhysicalPosition<i32>,
@@ -179,7 +219,8 @@ mod native {
 
         #[test]
         fn owned_windows_share_topmost_band_and_remain_adjacent_without_focus() {
-            // 使用测试自建的隐藏窗口验证真实 Windows 层级，不触碰正在运行的应用。
+            // 使用屏幕外、不激活的可见窗口验证真实 Windows 层级。
+            // 隐藏窗口的 SetWindowPos(HWND_TOP) 不保证实际重排，不能代表用户窗口。
             unsafe {
                 struct TestWindow(HWND);
                 impl Drop for TestWindow {
@@ -213,6 +254,10 @@ mod native {
                 let other = create();
                 let foreground = GetForegroundWindow();
                 attach(main.0, unlock.0).unwrap();
+                for window in [main.0, unlock.0, other.0] {
+                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                    assert!(visible(window));
+                }
                 for topmost in [true, false, true, false] {
                     sync(main.0, unlock.0, topmost).unwrap();
                     assert_eq!(GetWindow(unlock.0, GW_OWNER).unwrap(), main.0);
@@ -240,6 +285,21 @@ mod native {
                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                 )
                 .unwrap();
+                SetWindowPos(
+                    other.0,
+                    Some(unlock.0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                )
+                .unwrap();
+                assert_eq!(
+                    GetWindow(main.0, GW_HWNDPREV).unwrap(),
+                    other.0,
+                    "测试前必须将其它窗口插入按钮与歌词之间"
+                );
                 sync(main.0, unlock.0, false).unwrap();
                 assert_eq!(GetWindow(main.0, GW_HWNDPREV).unwrap(), unlock.0);
                 let mut above = GetWindow(unlock.0, GW_HWNDPREV).ok();
