@@ -1,12 +1,14 @@
 <template>
   <div class="unlock-surface">
-    <button class="unlock-button" :class="{ 'is-visible': hovered }" title="解锁歌词窗口" aria-label="解锁歌词窗口" @click="unlock">
+    <button class="unlock-button" :class="{ 'is-visible': hovered }" :title="hint('toggleLock', '解锁歌词窗口')" aria-label="解锁歌词窗口" @click="unlock">
       <LockKeyhole :size="17" />
     </button>
   </div>
 </template>
 
 <script setup lang="ts">
+import { useShortcuts } from '../shortcuts';
+const { hint } = useShortcuts();
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { onMounted, onUnmounted, ref } from 'vue';

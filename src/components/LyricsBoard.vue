@@ -29,7 +29,6 @@ const props = defineProps<{
   durationMs?: number;
   lyrics: LyricsDocument | null;
   lyricsState: LyricsLoadState;
-  lyricsMessage: string | null;
   auxiliaryMode?: LyricsAuxiliaryMode;
 }>();
 
@@ -98,8 +97,7 @@ const displayText = computed(() => {
   if (displayMode.value === 'intro') return [props.title, props.artist].filter(Boolean).join(' - ');
   if (displayMode.value === 'interlude') return '● ● ●';
   if (props.lyricsState === 'loading') return '正在搜索歌词...';
-  if (props.lyricsState === 'notFound') return '暂无匹配歌词';
-  if (props.lyricsState === 'error') return props.lyricsMessage || '歌词加载失败';
+  if (props.lyricsState === 'error' || props.lyricsState === 'notFound') return '暂未获取到歌词';
   return '';
 });
 

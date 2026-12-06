@@ -1,6 +1,6 @@
 <template>
   <div ref="root" class="lyrics-refresh" @focusout="onFocusOut" @keydown.esc.stop.prevent="closeMenu(true)">
-    <button class="refresh-main" :disabled="disabled" title="按照当前渠道设置，重新读取歌词池并匹配获取歌词" @click="request('all')"><RefreshCw :size="16" :class="{ spinning: busy }" />重新获取歌词</button>
+    <button class="refresh-main" :disabled="disabled" :title="hint('refetchLyrics', '跳过软件自身缓存池，按当前渠道设置重新获取歌词')" @click="request('all')"><RefreshCw :size="16" :class="{ spinning: busy }" />重新获取歌词</button>
     <button ref="toggle" class="refresh-toggle" :disabled="disabled" aria-label="选择重新获取渠道" aria-haspopup="menu" :aria-expanded="menuOpen" :aria-controls="menuId" title="指定本次获取渠道" @click="toggleMenu" @keydown.down.prevent="openMenu"><ChevronDown :size="14" /></button>
     <div v-if="menuOpen" :id="menuId" ref="menu" class="refresh-menu" role="menu" aria-label="重新获取渠道" @keydown.down.prevent="moveFocus(1)" @keydown.up.prevent="moveFocus(-1)">
       <button v-for="item in items" :key="item.source" role="menuitem" type="button" :title="item.title" @click="request(item.source)">{{ item.label }}</button>
@@ -9,6 +9,8 @@
 </template>
 
 <script setup lang="ts">
+import { useShortcuts } from '../shortcuts';
+const { hint } = useShortcuts();
 import { nextTick, onMounted, onUnmounted, ref, useId, watch } from 'vue';
 import { ChevronDown, RefreshCw } from '@lucide/vue';
 import type { LyricsRefetchSource } from '../types';

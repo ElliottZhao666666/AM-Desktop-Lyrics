@@ -1,8 +1,11 @@
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_APPLE_MUSIC_AUTH_TOKEN: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkyNzgwNTM0LCJleHAiOjE3OTg4Mjg1MzQsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.wcf_7U-zcgUjY2L8d4HWFkdxP1YSJCkkqEpEtVPKpRARrlaag0DHyIpRcoUEWZU8kJlvx5Q7ZNp04OabfuiuAw";
+const DEFAULT_APPLE_MUSIC_AUTH_TOKEN: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzk2MTY0Mzc4LCJleHAiOjE4MDIyMTIzNzgsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.ZGvTwzo5y9urc1EO5ZC6RXtMNVwvVW7M9VC76YnRKir4C6jz5D_ZCY5xbRY8cRxDWL6TfNNtdYQtXbHYJM8o3w";
 
-// 仅迁移 1.0.1 随附的已过期公开默认值；用户自行填写的其它凭证保持原值。
+// 旧版随附的网页开发者 Token。
+const PREVIOUS_APPLE_MUSIC_AUTH_TOKEN: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkyNzgwNTM0LCJleHAiOjE3OTg4Mjg1MzQsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.wcf_7U-zcgUjY2L8d4HWFkdxP1YSJCkkqEpEtVPKpRARrlaag0DHyIpRcoUEWZU8kJlvx5Q7ZNp04OabfuiuAw";
+
+// 1.0.1 随附的网页开发者 Token。
 const LEGACY_APPLE_MUSIC_AUTH_TOKEN: &str = "Bearer eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzg2NjMyOTI0LCJleHAiOjE3OTI2ODA5MjQsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.hBgj61sZf-y7bmuvT-joXAUAcf7TVJ51732xnH5vFkLHOmsQHxVqGMYUuI4h8c0-RX3fRY3moylhLW8fewFJyw";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +101,10 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn normalize(mut self) -> Self {
-        if self.am_api_tokens.auth_token.trim() == LEGACY_APPLE_MUSIC_AUTH_TOKEN {
+        if matches!(
+            self.am_api_tokens.auth_token.trim(),
+            LEGACY_APPLE_MUSIC_AUTH_TOKEN | PREVIOUS_APPLE_MUSIC_AUTH_TOKEN
+        ) {
             self.am_api_tokens.auth_token = default_auth_token();
         }
         let defaults = default_lyrics_sources();
@@ -244,14 +250,19 @@ mod tests {
     }
 
     #[test]
-    fn expired_bundled_token_is_migrated_without_overwriting_custom_tokens() {
-        let mut config = AppConfig::default();
-        config.am_api_tokens.auth_token = LEGACY_APPLE_MUSIC_AUTH_TOKEN.into();
-        config.am_api_tokens.media_user_token = "user-token".into();
-        let migrated = config.normalize();
-        assert_eq!(migrated.am_api_tokens.auth_token, default_auth_token());
-        assert_eq!(migrated.am_api_tokens.media_user_token, "user-token");
-        let mut custom = migrated;
+    fn previous_bundled_tokens_are_migrated_without_overwriting_custom_tokens() {
+        for previous in [
+            LEGACY_APPLE_MUSIC_AUTH_TOKEN,
+            PREVIOUS_APPLE_MUSIC_AUTH_TOKEN,
+        ] {
+            let mut config = AppConfig::default();
+            config.am_api_tokens.auth_token = previous.into();
+            config.am_api_tokens.media_user_token = "user-token".into();
+            let migrated = config.normalize();
+            assert_eq!(migrated.am_api_tokens.auth_token, default_auth_token());
+            assert_eq!(migrated.am_api_tokens.media_user_token, "user-token");
+        }
+        let mut custom = AppConfig::default();
         custom.am_api_tokens.auth_token = "Bearer custom-value".into();
         assert_eq!(
             custom.normalize().am_api_tokens.auth_token,

@@ -22,11 +22,11 @@
       :duration-ms="durationMs"
       :auxiliary-available="availableAuxiliary"
       :auxiliary-mode="auxiliaryMode"
-      :auxiliary-enabled="enabledAuxiliary"
+      :follow-pointer="followToolbarPointer"
       @prev="onPrev"
       @playPause="onPlayPause"
       @next="onNext"
-      @auxiliaryChange="setAuxiliaryEnabled"
+      @auxiliaryChange="toggleAuxiliary"
       @lyricsEarlier="adjustLyricsOffset(-500)"
       @lyricsLater="adjustLyricsOffset(500)"
       @settings="onSettings"
@@ -41,7 +41,6 @@
       :duration-ms="durationMs"
       :lyrics="currentLyrics"
       :lyrics-state="lyricsState"
-      :lyrics-message="lyricsMessage"
       :auxiliary-mode="auxiliaryMode"
     />
   </div>
@@ -99,24 +98,18 @@ const lyricsTimeOffsetMs = ref(0);
 let lyricsTimeOffsetRevision = -1;
 const currentLyrics = ref<LyricsDocument | null>(null);
 const auxiliaryPreference = ref<LyricsAuxiliaryMode>('off');
+const followToolbarPointer = ref(false);
 const availableAuxiliary = computed(() => auxiliaryAvailability(currentLyrics.value));
-// null 表示本次运行尚未手动操作；第一次操作后，两项开关独立保留到退出。
-const sessionTranslationEnabled = ref<boolean | null>(null);
-const sessionPronunciationEnabled = ref<boolean | null>(null);
-const enabledAuxiliary = computed(() => {
-  if (sessionTranslationEnabled.value !== null) {
-    return { translation: sessionTranslationEnabled.value, pronunciation: sessionPronunciationEnabled.value === true };
-  }
-  const mode = preferredAuxiliaryMode(auxiliaryPreference.value, availableAuxiliary.value);
-  return { translation: mode === 'translation', pronunciation: mode === 'pronunciation' };
-});
+// null 使用通用设置，off 是用户本次运行明确选了关闭。
+const auxiliaryOverride = ref<LyricsAuxiliaryMode | null>(null);
+let auxiliaryEdited = false;
+let saveAuxiliary = Promise.resolve();
 const auxiliaryMode = computed<LyricsAuxiliaryMode>(() => {
-  if (enabledAuxiliary.value.translation && availableAuxiliary.value.translation) return 'translation';
-  if (enabledAuxiliary.value.pronunciation && availableAuxiliary.value.pronunciation) return 'pronunciation';
-  return 'off';
+  const selected = auxiliaryOverride.value;
+  if (selected === null) return preferredAuxiliaryMode(auxiliaryPreference.value, availableAuxiliary.value);
+  return selected !== 'off' && availableAuxiliary.value[selected] ? selected : 'off';
 });
 const lyricsState = ref<LyricsLoadState>('loading');
-const lyricsMessage = ref<string | null>(null);
 const controlsLocked = ref(false);
 
 // 事件注销句柄
@@ -173,20 +166,14 @@ function applyTheme(css: string) {
   style.textContent = css;
 }
 
-function setAuxiliaryEnabled(change: { mode: Exclude<LyricsAuxiliaryMode, 'off'>; enabled: boolean }) {
-  if (!availableAuxiliary.value[change.mode]) return;
-  // 手动选择接管默认偏好，未手动开启的另一种内容不随切歌自动打开。
-  if (sessionTranslationEnabled.value === null) {
-    sessionTranslationEnabled.value = false;
-    sessionPronunciationEnabled.value = false;
-  }
-  if (change.mode === 'translation') {
-    sessionTranslationEnabled.value = change.enabled;
-    if (change.enabled) sessionPronunciationEnabled.value = false;
-  } else {
-    sessionPronunciationEnabled.value = change.enabled;
-    if (change.enabled) sessionTranslationEnabled.value = false;
-  }
+function toggleAuxiliary(requested: Exclude<LyricsAuxiliaryMode, 'off'>) {
+  if (!availableAuxiliary.value[requested]) return;
+  const mode = auxiliaryMode.value === requested ? 'off' : requested;
+  auxiliaryEdited = true;
+  auxiliaryOverride.value = mode;
+  saveAuxiliary = saveAuxiliary
+    .then(() => invoke<void>('set_runtime_lyrics_auxiliary', { mode }))
+    .catch(error => console.error('保存本次运行的歌词辅助显示状态失败', error));
 }
 
 function applySettings(settings: AppSettings) {
@@ -194,6 +181,7 @@ function applySettings(settings: AppSettings) {
   const preference = settings.lyricsAuxiliaryPreference === 'translation' || settings.lyricsAuxiliaryPreference === 'pronunciation'
     ? settings.lyricsAuxiliaryPreference : 'off';
   auxiliaryPreference.value = preference;
+  followToolbarPointer.value = settings.followToolbarPointer === true;
 }
 
 function applyLyricsTimeOffset(payload: RuntimeLyricsTimeOffset) {
@@ -226,7 +214,6 @@ function updateInterpolatedPosition(now: number) {
 function clearLyricsForTrackChange(now: number) {
   currentLyrics.value = null;
   lyricsState.value = 'loading';
-  lyricsMessage.value = null;
   positionMs.value = 0;
   durationMs.value = 0;
   playbackClock.reset(now);
@@ -258,7 +245,6 @@ function applyLyricsSnapshot(payload: LyricsSnapshotPayload) {
   lastLyricsRevision = payload.revision;
   currentLyrics.value = payload.document;
   lyricsState.value = payload.status?.state ?? 'loading';
-  lyricsMessage.value = payload.status?.message ?? null;
 }
 
 // ==========================================
@@ -281,18 +267,26 @@ onMounted(async () => {
   unlistenLyricsTimeOffset = await listen<RuntimeLyricsTimeOffset>('lyrics-time-offset-changed', (event) => {
     applyLyricsTimeOffset(event.payload);
   });
-  unlistenSettings = await listen<AppSettings>('settings-changed', (event) => applySettings(event.payload));
-  const [settingsResult, offsetResult] = await Promise.allSettled([
+  let receivedSettingsEvent = false;
+  unlistenSettings = await listen<AppSettings>('settings-changed', (event) => {
+    receivedSettingsEvent = true;
+    applySettings(event.payload);
+  });
+  const [settingsResult, offsetResult, auxiliaryResult] = await Promise.allSettled([
     invoke<AppSettings>('get_settings'),
     invoke<RuntimeLyricsTimeOffset>('get_runtime_lyrics_time_offset'),
+    invoke<LyricsAuxiliaryMode | null>('get_runtime_lyrics_auxiliary'),
   ]);
   if (settingsResult.status === 'fulfilled') {
-    applySettings(settingsResult.value);
+    if (!receivedSettingsEvent) applySettings(settingsResult.value);
     // 偏移命令失败时仍能使用持久化值，不让主题或可选设置阻断恢复。
     if (offsetResult.status === 'rejected' && lyricsTimeOffsetRevision < 0) lyricsTimeOffsetMs.value = settingsResult.value.lyricsTimeOffsetMs;
   } else console.error('get_settings failed:', settingsResult.reason);
   if (offsetResult.status === 'fulfilled') applyLyricsTimeOffset(offsetResult.value);
   else console.error('get_runtime_lyrics_time_offset failed:', offsetResult.reason);
+  if (auxiliaryResult.status === 'fulfilled' && !auxiliaryEdited) {
+    auxiliaryOverride.value = auxiliaryResult.value ?? null;
+  }
 
   // 监听 Rust 端广播的媒体状态变更事件
   unlistenMediaState = await listen<MediaStatePayload>('media-state-changed', (event) => {
@@ -391,7 +385,7 @@ const onSettings = async () => {
 
 const onHide = async () => {
   console.log('[UI] Hide lyrics window');
-  await getCurrentWindow().hide();
+  await invoke('hide_lyrics');
 };
 </script>
 

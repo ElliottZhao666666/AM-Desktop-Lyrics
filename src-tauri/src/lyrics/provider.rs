@@ -338,7 +338,7 @@ async fn fetch_document(
             }
             "qqMusic" => qq_music::fetch_matched_lyrics(track, duration_ms)
                 .await
-                .map_err(|error| format!("QQ 音乐获取失败: {error}")),
+                .map_err(|error| qq_failure("获取歌词", error)),
             _ => Ok(None),
         };
         match result {
@@ -347,7 +347,7 @@ async fn fetch_document(
             Err(error) => {
                 eprintln!(
                     "[歌词][请求{request_id}] {name} 获取失败，{next_step}: {}",
-                    brief_error(&error)
+                    error.replace(['\r', '\n'], " ")
                 );
                 errors.push(error);
             }
@@ -364,6 +364,11 @@ async fn fetch_document(
             .and_then(Option::as_ref)
             .is_some_and(|candidate| candidate.used_ambiguous_fallback),
     )
+}
+
+fn qq_failure(action: &str, error: impl std::fmt::Display) -> String {
+    eprintln!("[歌词][QQ 音乐] {action}失败：{error}");
+    format!("QQ 音乐{action}失败，详情请查看日志")
 }
 
 fn missing_lyrics_result(
@@ -775,13 +780,13 @@ pub async fn search_qq_lyrics(track: TrackIdentity) -> Result<Vec<QqSongCandidat
     }
     qq_music::search_songs(&track)
         .await
-        .map_err(|error| format!("搜索 Q音歌曲失败: {error}"))
+        .map_err(|error| qq_failure("搜索歌曲", error))
 }
 #[tauri::command]
 pub async fn preview_qq_lyrics(candidate: QqSongCandidate) -> Result<QqLyricsPreview, String> {
     qq_music::preview_lyrics(candidate)
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| qq_failure("预览歌词", error))?
         .ok_or_else(|| "此歌曲没有可用的时间轴歌词".into())
 }
 #[tauri::command]
@@ -864,7 +869,7 @@ async fn apply_selected(
     let (token, _) = begin_forced_request(&track, &app)?;
     let result = qq_music::fetch_lyrics_by_song(&track, &candidate)
         .await
-        .map_err(|error| error.to_string());
+        .map_err(|error| qq_failure("获取歌词", error));
     let result = result.map(|document| {
         document.map(|mut document| {
             document.source = crate::domain::LyricsSource::Manual;

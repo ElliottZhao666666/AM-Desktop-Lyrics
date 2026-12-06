@@ -305,16 +305,17 @@ fn ensure_api_success(
     request_key: &str,
     stage: &str,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let code = value
+    let request_code = value
         .get(request_key)
         .and_then(|request| request.get("code"))
-        .and_then(Value::as_i64)
-        .unwrap_or(-1);
-    if code == 0 {
+        .and_then(Value::as_i64);
+    let top_code = value.get("code").and_then(Value::as_i64).unwrap_or(0);
+    if top_code == 0 && request_code == Some(0) {
         println!("[QQ] {stage} API 状态正常: code=0");
         Ok(())
     } else {
-        Err(format!("QQ 音乐{stage} API 返回错误码 {code}").into())
+        eprintln!("[QQ] {stage} API 拒绝请求：code={top_code}, {request_key}.code={request_code:?}, response={value}");
+        Err(format!("QQ 音乐{stage}请求失败").into())
     }
 }
 
@@ -326,7 +327,7 @@ async fn fetch_legacy_lyric(
         "[QQ] 请求兼容歌词接口: endpoint={}, mid={song_mid:?}",
         LEGACY_LYRIC_URL
     );
-    let value: Value = client
+    let response = client
         .get(LEGACY_LYRIC_URL)
         .query(&[
             ("songmid", song_mid),
@@ -344,13 +345,12 @@ async fn fetch_legacy_lyric(
         .header("Referer", "https://y.qq.com/portal/player.html")
         .header("Origin", "https://y.qq.com")
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
+    let value = decode_api_response(response, "兼容歌词").await?;
     let code = value.get("retcode").and_then(Value::as_i64).unwrap_or(-1);
     if code != 0 {
-        return Err(format!("QQ 音乐兼容歌词 API 返回错误码 {code}").into());
+        eprintln!("[QQ] 兼容歌词 API 拒绝请求：retcode={code}, response={value}");
+        return Err("QQ 音乐兼容歌词请求失败".into());
     }
     let lyric = value
         .get("lyric")
@@ -421,7 +421,7 @@ async fn post_api<T: Serialize + ?Sized>(
             Ok(response) => {
                 let status = response.status();
                 println!("[QQ] POST 响应: status={status}");
-                return Ok(response.error_for_status()?.json().await?);
+                return decode_api_response(response, "统一接口").await;
             }
             Err(error) if attempt < 2 && (error.is_connect() || error.is_timeout()) => {
                 eprintln!("[Lyrics] QQ 音乐连接失败，正在重试: {error}");
@@ -436,6 +436,21 @@ async fn post_api<T: Serialize + ?Sized>(
         .into())
 }
 
+async fn decode_api_response(
+    response: reqwest::Response,
+    stage: &str,
+) -> Result<Value, Box<dyn Error + Send + Sync>> {
+    if let Err(error) = response.error_for_status_ref() {
+        let body = response.text().await.unwrap_or_default();
+        eprintln!(
+            "[QQ] {stage} HTTP 请求失败：{error}，响应={}",
+            body.replace(['\r', '\n'], " ")
+        );
+        return Err(error.into());
+    }
+    Ok(response.json().await?)
+}
+
 fn parse_lrc(value: &str) -> Vec<LyricLine> {
     crate::lyrics::lrc::parse_lrc(value, None)
 }
@@ -445,6 +460,17 @@ mod tests {
     use super::{fetch_lyrics, parse_candidate, parse_lrc, plain_lyrics, qq_artist_query};
     use crate::domain::{LyricsSource, TrackIdentity};
     use serde_json::json;
+
+    #[test]
+    fn upstream_2001_does_not_escape_in_user_facing_error() {
+        for response in [
+            json!({"code":2001, "req_0":{"code":0}, "message":"internal"}),
+            json!({"code":0, "req_0":{"code":2001,"message":"internal"}}),
+        ] {
+            let error = super::ensure_api_success(&response, "req_0", "搜索").unwrap_err();
+            assert_eq!(error.to_string(), "QQ 音乐搜索请求失败");
+        }
+    }
 
     #[test]
     fn unrelated_first_candidate_is_never_used_as_fallback() {

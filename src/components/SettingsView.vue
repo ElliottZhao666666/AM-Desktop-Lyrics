@@ -10,12 +10,16 @@
     </aside>
 
     <section class="settings-content">
-      <header class="settings-header"><div><p class="eyebrow">AMDL</p><h1>{{ currentSection.label }}</h1></div></header>
+      <header class="settings-header"><div><p class="eyebrow">AMDL</p><h1>{{ activeSection === 'shortcuts' ? '快捷键管理' : currentSection.label }}</h1></div></header>
 
       <div v-if="activeSection === 'general'" class="settings-list">
         <div class="setting-row"><div><strong>歌词时间偏移 (ms)</strong><p>调整后即时生效；点击“应用”后写入配置，并在下次运行时读取。</p></div><input :value="lyricsOffsetInput" class="offset-input" type="text" inputmode="numeric" @input="updateLyricsOffsetInput" /></div>
         <div class="setting-row"><div><strong>自动转换繁体歌词到简体</strong><p>显示歌词时自动转换为简体。</p></div><button class="switch" :class="{ on: settings.autoConvertTraditionalToSimplified }" role="switch" :aria-checked="settings.autoConvertTraditionalToSimplified" @click="settings.autoConvertTraditionalToSimplified = !settings.autoConvertTraditionalToSimplified"><span /></button></div>
         <div class="setting-row"><div><strong>保持歌词面板置顶</strong><p>让歌词面板保持在最前，锁定时解锁按钮显示在歌词上方。</p></div><button class="switch" :class="{ on: settings.lyricsWindowAlwaysOnTop }" role="switch" aria-label="保持歌词面板置顶" :aria-checked="settings.lyricsWindowAlwaysOnTop" @click="settings.lyricsWindowAlwaysOnTop = !settings.lyricsWindowAlwaysOnTop"><span /></button></div>
+        <div class="setting-row">
+          <div><strong>鼠标指针自动跟随上次点击的控制条按钮</strong><p>控制条重新排列时，指针跟随刚点击的按钮。主动移开鼠标即可停止跟随。</p></div>
+          <button type="button" class="switch" :class="{ on: settings.followToolbarPointer }" role="switch" aria-label="鼠标指针自动跟随上次点击的控制条按钮" :aria-checked="!!settings.followToolbarPointer" @click="settings.followToolbarPointer = !settings.followToolbarPointer"><span /></button>
+        </div>
         <div class="setting-row"><div><strong>记忆歌词面板位置和大小</strong><p>保存拖动和缩放后的歌词面板状态。</p></div><button class="switch" :class="{ on: settings.rememberLyricsWindowBounds }" role="switch" :aria-checked="settings.rememberLyricsWindowBounds" @click="settings.rememberLyricsWindowBounds = !settings.rememberLyricsWindowBounds"><span /></button></div>
         <div class="setting-row"><div><strong>缓存池歌曲数</strong><p>保存最近使用的歌词；减少数量并应用后，会立即移除超出数量的旧缓存。</p></div><input v-model.number="settings.localCacheLimit" class="number-input" type="number" min="1" max="50" step="1" /></div>
         <div class="setting-row"><div><strong>获取失败时最大重试次数</strong><p>首次获取失败后，最多自动重试指定次数；0 表示不自动重试。手动重新获取可重新开始。</p></div><select v-model.number="settings.lyricsMaxRetries" class="number-input" aria-label="获取失败时最大重试次数"><option v-for="count in [0, 1, 2, 3, 4, 5]" :key="count" :value="count">{{ count }}</option></select></div>
@@ -70,6 +74,8 @@
         </div>
         <component :is="'style'">{{ settings.themeCss }}</component>
       </div>
+
+      <ShortcutManager v-else-if="activeSection === 'shortcuts'" />
 
       <div v-else-if="activeSection === 'logs'" class="logs-workspace">
         <div class="logs-toolbar">
@@ -180,7 +186,7 @@
         </div>
       </div>
 
-      <footer class="settings-footer"><span class="save-message">{{ message }}</span><div v-if="activeSection === 'general' || activeSection === 'appearance' || activeSection === 'lyricsSources'" class="footer-actions"><button class="button secondary" @click="closeWindow">取消</button><button class="button primary" @click="saveAll">{{ activeSection === 'lyricsSources' ? '保存并生效' : '应用' }}</button></div></footer>
+      <footer v-if="activeSection !== 'shortcuts'" class="settings-footer"><span class="save-message">{{ message }}</span><div v-if="activeSection === 'general' || activeSection === 'appearance' || activeSection === 'lyricsSources'" class="footer-actions"><button class="button secondary" @click="closeWindow">取消</button><button class="button primary" @click="saveAll">{{ activeSection === 'lyricsSources' ? '保存并生效' : '应用' }}</button></div></footer>
     </section>
   </main>
 </template>
@@ -195,17 +201,18 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
-import { Check, CloudDownload, Database, FileText, FolderOpen, Info, Palette, RefreshCw, Save, Search, Settings2, Globe, GitBranch } from '@lucide/vue';
+import { Keyboard, Check, CloudDownload, Database, FileText, FolderOpen, Info, Palette, RefreshCw, Save, Search, Settings2, Globe, GitBranch } from '@lucide/vue';
 import type { AppConfig, AppSettings, DeveloperTokenExpiry, LyricsRefetchSource, MediaSnapshotPayload, MediaStatePayload, QqLyricsPreview, QqSongCandidate, RuntimeLyricsTimeOffset, ThemeFile, TrackIdentity } from '../types';
 import { buildThemeCss, cloneEditor, mergeThemeCss, restoreThemeEditor, DEFAULT_EDITOR, DEFAULT_THEME_CSS, PRESETS, type ThemeEditor } from '../theme';
 import TextStyleEditor from './TextStyleEditor.vue';
 import LyricsPoolManager from './LyricsPoolManager.vue';
 import LyricsRefreshButton from './LyricsRefreshButton.vue';
+import ShortcutManager from './ShortcutManager.vue';
 import appIcon from '../../app-icon.png';
 
 const appVersion = __APP_VERSION__;
 
-const sections = [{ id: 'general', label: '通用', icon: Settings2 }, { id: 'appearance', label: '外观', icon: Palette }, { id: 'lyricsMatch', label: '匹配歌词', icon: Search }, { id: 'lyricsSources', label: '歌词渠道', icon: CloudDownload }, { id: 'lyricsPool', label: '歌词池管理', icon: Database }, { id: 'logs', label: '日志', icon: FileText }, { id: 'about', label: '关于', icon: Info }] as const;
+const sections = [{ id: 'general', label: '通用', icon: Settings2 }, { id: 'appearance', label: '外观', icon: Palette }, { id: 'lyricsMatch', label: '匹配歌词', icon: Search }, { id: 'lyricsSources', label: '歌词渠道', icon: CloudDownload }, { id: 'lyricsPool', label: '歌词池管理', icon: Database }, { id: 'shortcuts', label: '快捷键', icon: Keyboard }, { id: 'logs', label: '日志', icon: FileText }, { id: 'about', label: '关于', icon: Info }] as const;
 const activeSection = ref<typeof sections[number]['id']>('general');
 const settings = ref<AppSettings>({
   autoConvertTraditionalToSimplified: true,
@@ -217,6 +224,7 @@ const settings = ref<AppSettings>({
   lyricsTimeOffsetMs: 0,
   rememberLyricsWindowBounds: false,
   lyricsWindowAlwaysOnTop: true,
+  followToolbarPointer: false,
   lyricsWindowBounds: null,
 });
 const editor = ref<ThemeEditor>(cloneEditor(DEFAULT_EDITOR));

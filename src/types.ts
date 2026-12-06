@@ -115,6 +115,7 @@ export interface AppSettings {
   lyricsTimeOffsetMs: number;
   rememberLyricsWindowBounds: boolean;
   lyricsWindowAlwaysOnTop: boolean;
+  followToolbarPointer: boolean;
   lyricsWindowBounds: LyricsWindowBounds | null;
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "amdl"
-version = "1.0.3"
+version = "1.0.4"
 description = "Apple Music Desktop Lyrics"
 authors = ["月半菌"]
 homepage = "https://amdl.ybjun.com"
@@ -48,3 +48,4 @@ tauri-plugin-process = "2.3.1"
 
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 tauri-plugin-single-instance = "2"
+tauri-plugin-global-shortcut = "=2.3.2"

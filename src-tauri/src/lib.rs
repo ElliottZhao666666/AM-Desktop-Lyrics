@@ -20,6 +20,7 @@ pub mod lyrics;
 pub mod media;
 pub mod playback;
 pub mod settings_store;
+mod shortcuts;
 mod window_geometry;
 mod window_stack;
 
@@ -38,6 +39,9 @@ static LYRICS_OFFSET_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 static LYRICS_TIME_OFFSET_MS: AtomicI64 = AtomicI64::new(0);
 static LYRICS_TIME_OFFSET_REVISION: AtomicU64 = AtomicU64::new(0);
 static LYRICS_OFFSET_INITIALIZED: Once = Once::new();
+static LYRICS_AUXILIARY_OVERRIDE: Mutex<Option<domain::LyricsAuxiliaryPreference>> =
+    Mutex::new(None);
+static FOLLOW_TOOLBAR_POINTER: AtomicBool = AtomicBool::new(false);
 
 struct WindowLockState {
     locked: AtomicBool,
@@ -93,6 +97,8 @@ pub struct AppSettings {
     pub remember_lyrics_window_bounds: bool,
     #[serde(default = "default_true")]
     pub lyrics_window_always_on_top: bool,
+    #[serde(default)]
+    pub follow_toolbar_pointer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics_window_bounds: Option<LyricsWindowBounds>,
 }
@@ -126,6 +132,7 @@ impl Default for AppSettings {
             lyrics_time_offset_ms: 0,
             remember_lyrics_window_bounds: false,
             lyrics_window_always_on_top: true,
+            follow_toolbar_pointer: false,
             lyrics_window_bounds: None,
         }
     }
@@ -208,6 +215,7 @@ fn save_settings(app: AppHandle, settings: AppSettings) -> Result<(), String> {
             latest_bounds
         };
         write_settings_unlocked(&settings)?;
+        FOLLOW_TOOLBAR_POINTER.store(settings.follow_toolbar_pointer, Ordering::SeqCst);
         let conversion_changed = previous.auto_convert_traditional_to_simplified
             != settings.auto_convert_traditional_to_simplified;
         (settings, conversion_changed)
@@ -263,6 +271,44 @@ fn get_runtime_lyrics_time_offset() -> RuntimeLyricsTimeOffset {
         offset_ms: LYRICS_TIME_OFFSET_MS.load(Ordering::SeqCst),
         revision: LYRICS_TIME_OFFSET_REVISION.load(Ordering::SeqCst),
     }
+}
+
+#[tauri::command]
+fn get_runtime_lyrics_auxiliary() -> Option<domain::LyricsAuxiliaryPreference> {
+    *LYRICS_AUXILIARY_OVERRIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[tauri::command]
+fn set_runtime_lyrics_auxiliary(
+    window: tauri::WebviewWindow,
+    mode: domain::LyricsAuxiliaryPreference,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("只能从歌词面板切换翻译或注音".into());
+    }
+    *LYRICS_AUXILIARY_OVERRIDE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(mode);
+    Ok(())
+}
+
+#[tauri::command]
+fn follow_toolbar_pointer(
+    window: tauri::WebviewWindow,
+    expected: tauri::PhysicalPosition<i32>,
+    target: tauri::PhysicalPosition<i32>,
+) -> Result<bool, String> {
+    if window.label() != "main"
+        || !FOLLOW_TOOLBAR_POINTER.load(Ordering::SeqCst)
+        || window
+            .try_state::<WindowLockState>()
+            .is_none_or(|state| state.locked.load(Ordering::SeqCst))
+    {
+        return Ok(false);
+    }
+    window_stack::follow_pointer(&window, expected, target)
 }
 
 fn update_runtime_lyrics_time_offset(
@@ -537,6 +583,7 @@ mod window_preferences_tests {
         }))
         .unwrap();
         assert!(legacy.lyrics_window_always_on_top);
+        assert!(!legacy.follow_toolbar_pointer);
         assert_eq!(legacy.lyrics_max_retries, 3);
         assert_eq!(
             legacy.lyrics_auxiliary_preference,
@@ -544,9 +591,11 @@ mod window_preferences_tests {
         );
         let mut settings = legacy;
         settings.lyrics_window_always_on_top = false;
+        settings.follow_toolbar_pointer = true;
         let restored: AppSettings =
             serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
         assert!(!restored.lyrics_window_always_on_top);
+        assert!(restored.follow_toolbar_pointer);
         assert!(restored.remember_lyrics_window_bounds);
         assert_eq!(restored.lyrics_window_bounds.unwrap().x, -1200);
         assert_eq!(restored.lyrics_time_offset_ms, -1500);
@@ -655,14 +704,47 @@ fn set_window_locked(
 }
 
 fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.show();
-        let _ = window.set_focus();
+    if let Err(error) = show_lyrics_window(app, true) {
+        eprintln!("[窗口] 显示歌词面板失败：{error}");
     }
-    if app.try_state::<WindowLockState>().is_some() {
-        let _ = position_unlock_window(app);
-        let _ = window_stack::sync(app);
+}
+
+#[tauri::command]
+fn hide_lyrics(app: AppHandle) -> Result<(), String> {
+    window_stack::hide_unlock(&app)?;
+    app.get_webview_window("main")
+        .ok_or("找不到歌词面板")?
+        .hide()
+        .map_err(|e| e.to_string())
+}
+
+fn toggle_lyrics_visibility(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
+    if window.is_visible().map_err(|e| e.to_string())? {
+        return hide_lyrics(app.clone());
     }
+    show_lyrics_window(app, false)
+}
+
+fn show_lyrics_window(app: &AppHandle, focus: bool) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
+    if focus {
+        window.show().map_err(|e| e.to_string())?;
+        window.set_focus().map_err(|e| e.to_string())?;
+    } else {
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+            let _ = ShowWindow(window.hwnd().map_err(|e| e.to_string())?, SW_SHOWNOACTIVATE);
+        }
+        #[cfg(not(windows))]
+        window.show().map_err(|e| e.to_string())?;
+    }
+    if app.try_state::<WindowLockState>().is_none() {
+        return Ok(());
+    }
+    position_unlock_window(app)?;
+    window_stack::sync(app)
 }
 
 fn monitor_screen(monitor: &tauri::Monitor) -> window_geometry::Screen {
@@ -801,6 +883,12 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(shortcuts::handle)
+                .build(),
+        )
+        .manage(shortcuts::Runtime::default())
         .setup(|app| {
             logger::initialize(app.handle())?;
             println!("[AMDL][启动] 日志系统已初始化");
@@ -809,6 +897,7 @@ pub fn run() {
             let handle = app.handle().clone();
             media::smtc::SmtcManager::new(handle).start();
             let initial_settings = get_settings().unwrap_or_default();
+            FOLLOW_TOOLBAR_POINTER.store(initial_settings.follow_toolbar_pointer, Ordering::SeqCst);
             let bounds_save_suspended = Arc::new(AtomicBool::new(true));
             let bounds_save_generation = Arc::new(AtomicU64::new(0));
             let bounds_sender = start_window_bounds_writer(
@@ -838,6 +927,10 @@ pub fn run() {
             let show_main_interface_item =
                 MenuItem::with_id(app, "show-main-interface", "显示主界面", true, None::<&str>)?;
             let settings_item = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
+            app.manage(shortcuts::TrayItems {
+                visibility: show_main_interface_item.clone(),
+                settings: settings_item.clone(),
+            });
             let reset_position_item = MenuItem::with_id(
                 app,
                 "reset-window-bounds",
@@ -891,8 +984,9 @@ pub fn run() {
                     }
                 }
                 "show-main-interface" => {
-                    println!("[AMDL][托盘] 显示主界面");
-                    show_main_window(&menu_app);
+                    if let Err(error) = toggle_lyrics_visibility(&menu_app) {
+                        eprintln!("[AMDL] 切换面板显隐失败：{error}");
+                    }
                 }
                 "always-on-top" => {
                     let state = menu_app.state::<WindowLockState>();
@@ -939,8 +1033,7 @@ pub fn run() {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                         if !EXIT_REQUESTED.load(Ordering::SeqCst) {
                             api.prevent_close();
-                            let _ = bounded_window.hide();
-                            let _ = window_stack::hide_unlock(bounded_window.app_handle());
+                            let _ = hide_lyrics(bounded_window.app_handle().clone());
                         }
                         return;
                     }
@@ -1005,6 +1098,7 @@ pub fn run() {
                 let _ = window.hide();
             }
             window_stack::initialize(app.handle())?;
+            shortcuts::initialize(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1013,11 +1107,19 @@ pub fn run() {
             media::smtc::next_track,
             media::smtc::prev_track,
             get_settings,
+            shortcuts::get_shortcuts,
+            shortcuts::save_shortcuts,
+            shortcuts::set_shortcut_capture,
+            shortcuts::execute_action,
+            hide_lyrics,
             save_settings,
             get_config,
             save_config,
             config::inspect_apple_developer_token,
             get_runtime_lyrics_time_offset,
+            get_runtime_lyrics_auxiliary,
+            set_runtime_lyrics_auxiliary,
+            follow_toolbar_pointer,
             set_runtime_lyrics_time_offset,
             adjust_runtime_lyrics_time_offset,
             import_theme_file,

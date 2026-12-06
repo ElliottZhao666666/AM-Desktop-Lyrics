@@ -374,7 +374,11 @@ pub async fn fetch_syllable_lyrics(
     let status = response.status();
     let body = response.text().await?;
     if !status.is_success() {
-        return Err(format!("Apple Music API 返回 HTTP {status}: {body}").into());
+        eprintln!(
+            "[歌词][Apple Music API] 曲目 {track_id} 返回 HTTP {status}：{}",
+            body.replace(['\r', '\n'], " ")
+        );
+        return Err(format!("Apple Music API 返回 HTTP {status}").into());
     }
     let Some(document) = response_document(&body) else {
         return Ok(body);

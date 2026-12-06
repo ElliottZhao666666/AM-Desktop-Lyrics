@@ -5,6 +5,54 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 
+pub fn follow_pointer(
+    window: &tauri::WebviewWindow,
+    expected: tauri::PhysicalPosition<i32>,
+    target: tauri::PhysicalPosition<i32>,
+) -> Result<bool, String> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetAncestor, GetCursorPos, SetCursorPos, WindowFromPoint, GA_ROOT,
+    };
+
+    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
+    if !native::visible(hwnd) {
+        return Ok(false);
+    }
+    let size = window.inner_size().map_err(|error| error.to_string())?;
+    for point in [expected, target] {
+        if point.x < 0
+            || point.y < 0
+            || point.x as u32 >= size.width
+            || point.y as u32 >= size.height
+        {
+            return Ok(false);
+        }
+    }
+    let origin = window.inner_position().map_err(|error| error.to_string())?;
+    let screen = |point: tauri::PhysicalPosition<i32>| POINT {
+        x: origin.x.saturating_add(point.x),
+        y: origin.y.saturating_add(point.y),
+    };
+    let expected = screen(expected);
+    let target = screen(target);
+    let tolerance = (4.0 * window.scale_factor().map_err(|error| error.to_string())?).ceil() as u32;
+    let mut cursor = POINT::default();
+    // 取最终原生坐标，避免 IPC 排队时覆盖用户刚做出的移动。
+    unsafe {
+        GetCursorPos(&mut cursor).map_err(|error| error.to_string())?;
+        if cursor.x.abs_diff(expected.x) > tolerance
+            || cursor.y.abs_diff(expected.y) > tolerance
+            || GetAncestor(WindowFromPoint(cursor), GA_ROOT) != hwnd
+            || GetAncestor(WindowFromPoint(target), GA_ROOT) != hwnd
+        {
+            return Ok(false);
+        }
+        SetCursorPos(target.x, target.y).map_err(|error| error.to_string())?;
+    }
+    Ok(true)
+}
+
 pub fn in_unlock_region(bounds: LyricsWindowBounds, scale: f64, x: f64, y: f64) -> bool {
     x >= f64::from(bounds.x)
         && x < f64::from(bounds.x) + f64::from(bounds.width)
