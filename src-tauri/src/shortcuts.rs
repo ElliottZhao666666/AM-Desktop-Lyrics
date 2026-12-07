@@ -18,6 +18,8 @@ pub enum Action {
     ToggleLock,
     LyricsEarlier,
     LyricsLater,
+    ToggleTranslation,
+    TogglePronunciation,
     OpenSettings,
     RefetchLyrics,
     PlayPause,
@@ -25,11 +27,13 @@ pub enum Action {
     NextTrack,
 }
 impl Action {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::ToggleVisibility,
         Self::ToggleLock,
         Self::LyricsEarlier,
         Self::LyricsLater,
+        Self::ToggleTranslation,
+        Self::TogglePronunciation,
         Self::OpenSettings,
         Self::RefetchLyrics,
         Self::PlayPause,
@@ -42,6 +46,8 @@ impl Action {
             Self::ToggleLock => "锁定/解锁面板",
             Self::LyricsEarlier => "歌词提前 500ms",
             Self::LyricsLater => "歌词延后 500ms",
+            Self::ToggleTranslation => "歌词翻译",
+            Self::TogglePronunciation => "歌词注音",
             Self::OpenSettings => "打开设置",
             Self::RefetchLyrics => "重新获取歌词",
             Self::PlayPause => "播放/暂停",
@@ -585,6 +591,18 @@ pub async fn execute_action(app: AppHandle, action: Action) -> Result<(), String
         return Err("软件正在退出".into());
     }
     match action {
+        // 在主歌词窗口复用控制条的同一切换入口，保留可用性、互斥及会话记忆。
+        Action::ToggleTranslation | Action::TogglePronunciation => app
+            .emit_to(
+                "main",
+                "lyrics-auxiliary-toggle",
+                if action == Action::ToggleTranslation {
+                    "translation"
+                } else {
+                    "pronunciation"
+                },
+            )
+            .map_err(|error| error.to_string()),
         Action::PlayPause => crate::media::smtc::play_pause().await,
         Action::PrevTrack => crate::media::smtc::prev_track().await,
         Action::NextTrack => crate::media::smtc::next_track().await,
@@ -687,6 +705,28 @@ mod tests {
                 .unwrap(),
             Config::default()
         );
+    }
+    #[test]
+    fn legacy_configuration_adds_disabled_auxiliary_actions_before_settings() {
+        let mut legacy = Config::default();
+        legacy.bindings.retain(|binding| {
+            !matches!(
+                binding.action,
+                Action::ToggleTranslation | Action::TogglePronunciation
+            )
+        });
+        let normalized = normalize(legacy).unwrap();
+        assert_eq!(normalized.bindings.len(), 11);
+        assert_eq!(normalized.bindings[4].action, Action::ToggleTranslation);
+        assert_eq!(normalized.bindings[5].action, Action::TogglePronunciation);
+        assert_eq!(normalized.bindings[6].action, Action::OpenSettings);
+        for binding in &normalized.bindings[4..6] {
+            assert!(!binding.enabled);
+            assert!(binding.shortcut.is_empty());
+        }
+        let serialized = serde_json::to_value(&normalized).unwrap();
+        assert_eq!(serialized["bindings"][4]["action"], "toggleTranslation");
+        assert_eq!(serialized["bindings"][5]["action"], "togglePronunciation");
     }
     #[test]
     fn duplicate_aliases_and_missing_or_reserved_keys_are_rejected() {

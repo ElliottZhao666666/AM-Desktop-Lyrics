@@ -224,7 +224,7 @@ const settings = ref<AppSettings>({
   lyricsTimeOffsetMs: 0,
   rememberLyricsWindowBounds: false,
   lyricsWindowAlwaysOnTop: true,
-  followToolbarPointer: false,
+  followToolbarPointer: true,
   lyricsWindowBounds: null,
 });
 const editor = ref<ThemeEditor>(cloneEditor(DEFAULT_EDITOR));

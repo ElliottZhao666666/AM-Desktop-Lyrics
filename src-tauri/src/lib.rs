@@ -41,7 +41,7 @@ static LYRICS_TIME_OFFSET_REVISION: AtomicU64 = AtomicU64::new(0);
 static LYRICS_OFFSET_INITIALIZED: Once = Once::new();
 static LYRICS_AUXILIARY_OVERRIDE: Mutex<Option<domain::LyricsAuxiliaryPreference>> =
     Mutex::new(None);
-static FOLLOW_TOOLBAR_POINTER: AtomicBool = AtomicBool::new(false);
+static FOLLOW_TOOLBAR_POINTER: AtomicBool = AtomicBool::new(true);
 
 struct WindowLockState {
     locked: AtomicBool,
@@ -97,7 +97,7 @@ pub struct AppSettings {
     pub remember_lyrics_window_bounds: bool,
     #[serde(default = "default_true")]
     pub lyrics_window_always_on_top: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub follow_toolbar_pointer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics_window_bounds: Option<LyricsWindowBounds>,
@@ -132,7 +132,7 @@ impl Default for AppSettings {
             lyrics_time_offset_ms: 0,
             remember_lyrics_window_bounds: false,
             lyrics_window_always_on_top: true,
-            follow_toolbar_pointer: false,
+            follow_toolbar_pointer: true,
             lyrics_window_bounds: None,
         }
     }
@@ -583,7 +583,7 @@ mod window_preferences_tests {
         }))
         .unwrap();
         assert!(legacy.lyrics_window_always_on_top);
-        assert!(!legacy.follow_toolbar_pointer);
+        assert!(legacy.follow_toolbar_pointer);
         assert_eq!(legacy.lyrics_max_retries, 3);
         assert_eq!(
             legacy.lyrics_auxiliary_preference,
@@ -609,6 +609,20 @@ mod window_preferences_tests {
         let excessive: AppSettings =
             serde_json::from_value(serde_json::json!({"lyricsMaxRetries":9})).unwrap();
         assert_eq!(normalize_settings(excessive).lyrics_max_retries, 5);
+    }
+
+    #[test]
+    fn pointer_follow_defaults_on_and_preserves_explicit_false() {
+        assert!(AppSettings::default().follow_toolbar_pointer);
+        let legacy: AppSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(legacy.follow_toolbar_pointer);
+        let disabled: AppSettings = serde_json::from_value(serde_json::json!({
+            "followToolbarPointer": false
+        }))
+        .unwrap();
+        let restored: AppSettings =
+            serde_json::from_value(serde_json::to_value(disabled).unwrap()).unwrap();
+        assert!(!restored.follow_toolbar_pointer);
     }
 
     #[test]

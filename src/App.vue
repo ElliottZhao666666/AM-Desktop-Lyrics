@@ -98,7 +98,7 @@ const lyricsTimeOffsetMs = ref(0);
 let lyricsTimeOffsetRevision = -1;
 const currentLyrics = ref<LyricsDocument | null>(null);
 const auxiliaryPreference = ref<LyricsAuxiliaryMode>('off');
-const followToolbarPointer = ref(false);
+const followToolbarPointer = ref(true);
 const availableAuxiliary = computed(() => auxiliaryAvailability(currentLyrics.value));
 // null 使用通用设置，off 是用户本次运行明确选了关闭。
 const auxiliaryOverride = ref<LyricsAuxiliaryMode | null>(null);
@@ -120,6 +120,7 @@ let animationFrameId: number | null = null;
 let unlistenLockState: UnlistenFn | null = null;
 let unlistenSettings: UnlistenFn | null = null;
 let unlistenLyricsTimeOffset: UnlistenFn | null = null;
+let unlistenAuxiliaryToggle: UnlistenFn | null = null;
 const displayPositionMs = computed(() => {
   const adjusted = positionMs.value - lyricsTimeOffsetMs.value;
   return Math.max(0, durationMs.value > 0 ? Math.min(adjusted, durationMs.value) : adjusted);
@@ -181,7 +182,7 @@ function applySettings(settings: AppSettings) {
   const preference = settings.lyricsAuxiliaryPreference === 'translation' || settings.lyricsAuxiliaryPreference === 'pronunciation'
     ? settings.lyricsAuxiliaryPreference : 'off';
   auxiliaryPreference.value = preference;
-  followToolbarPointer.value = settings.followToolbarPointer === true;
+  followToolbarPointer.value = settings.followToolbarPointer !== false;
 }
 
 function applyLyricsTimeOffset(payload: RuntimeLyricsTimeOffset) {
@@ -253,6 +254,9 @@ function applyLyricsSnapshot(payload: LyricsSnapshotPayload) {
 onMounted(async () => {
   if (currentWindowLabel === 'main') void checkForStartupUpdate();
   if (isSettingsWindow || isUnlockWindow || isLyricsEditorWindow) return;
+  unlistenAuxiliaryToggle = await listen<Exclude<LyricsAuxiliaryMode, 'off'>>('lyrics-auxiliary-toggle', event => {
+    if (event.payload === 'translation' || event.payload === 'pronunciation') toggleAuxiliary(event.payload);
+  });
 
   unlistenLockState = await listen<boolean>('lock-state-changed', (event) => {
     controlsLocked.value = event.payload;
@@ -321,6 +325,7 @@ onUnmounted(() => {
   unlistenLockState?.();
   unlistenSettings?.();
   unlistenLyricsTimeOffset?.();
+  unlistenAuxiliaryToggle?.();
   if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
 });
 
