@@ -11,7 +11,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.90+-000000?logo=rust&logoColor=white)](#)
 [![Platform](https://img.shields.io/badge/Platform-Windows_10%20%7C%2011-0078D6?logo=windows&logoColor=white)](#)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](#)
-[![Version](https://img.shields.io/badge/Version-1.0.4-d13c86)](https://github.com/ElliottZhao666666/AM-Desktop-Lyrics/releases/tag/v1.0.4)
+[![Version](https://img.shields.io/badge/Version-1.0.5-d13c86)](https://github.com/ElliottZhao666666/AM-Desktop-Lyrics/releases/tag/v1.0.5)
 
 [官网 (amdl.ybjun.com)](https://amdl.ybjun.com) • [反馈 Bug](mailto:main@ybjun.com) • [提交特性请求](https://github.com/ElliottZhao666666/AM-Desktop-Lyrics/issues/new)
 
@@ -23,7 +23,7 @@
 
 Windows 原生 Apple Music 客户端虽然体验优秀，但一直缺失国人习惯的“桌面悬浮歌词”功能。**AMDL (Apple Music Desktop Lyrics)** 旨在填补这一空白。
 
-借助系统级 SMTC 媒体监听，结合 Rust + Tauri 架构，AMDL 同步读取歌曲信息与播放状态，为你提供可自定义外观的桌面歌词。当前正式版本为 **1.0.4**，适用于 Windows 10 / 11，支持新版 Apple Music 的逐字缓存、官方翻译与注音，以及可自定义的全局快捷键。
+借助系统级 SMTC 媒体监听，结合 Rust + Tauri 架构，AMDL 同步读取歌曲信息与播放状态，为你提供可自定义外观的桌面歌词。当前开发版本为 **1.0.5**，适用于 Windows 10 / 11，支持新版 Apple Music 的逐字缓存、官方翻译与注音，以及可自定义的全局快捷键。
 
 ## 🚀 核心特性
 

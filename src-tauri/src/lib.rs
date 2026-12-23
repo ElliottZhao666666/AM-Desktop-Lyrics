@@ -833,6 +833,43 @@ fn current_window_bounds(window: &tauri::WebviewWindow) -> Option<LyricsWindowBo
     })
 }
 
+fn center_lyrics_window_horizontally(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let monitor = window
+        .current_monitor()
+        .map_err(|error| error.to_string())?
+        .ok_or("无法确定歌词面板所在显示器")?;
+    let monitor_position = monitor.position();
+    let monitor_size = monitor.size();
+    let centered = window_geometry::center_horizontally(
+        LyricsWindowBounds {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        },
+        LyricsWindowBounds {
+            x: monitor_position.x,
+            y: monitor_position.y,
+            width: monitor_size.width,
+            height: monitor_size.height,
+        },
+    );
+
+    window
+        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            centered.x, position.y,
+        )))
+        .map_err(|error| error.to_string())?;
+    println!(
+        "[AMDL][窗口] 已将歌词面板水平居中: 显示器 x={} 宽度={}，窗口 x={} 宽度={}",
+        monitor_position.x, monitor_size.width, centered.x, size.width
+    );
+    Ok(())
+}
+
 fn start_window_bounds_writer(
     generation: Arc<AtomicU64>,
     suspended: Arc<AtomicBool>,
@@ -958,12 +995,20 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let center_position_item = MenuItem::with_id(
+                app,
+                "center-window-horizontally",
+                "居中歌词面板",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 AMDL", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
                     &lock_item,
                     &topmost_item,
+                    &center_position_item,
                     &reset_position_item,
                     &show_main_interface_item,
                     &settings_item,
@@ -1021,6 +1066,11 @@ pub fn run() {
                 "reset-window-bounds" => {
                     if let Err(error) = reset_lyrics_window_bounds(&menu_app) {
                         eprintln!("[AMDL][托盘] 重置歌词面板位置失败: {error}");
+                    }
+                }
+                "center-window-horizontally" => {
+                    if let Err(error) = center_lyrics_window_horizontally(&menu_app) {
+                        eprintln!("[AMDL][托盘] 居中歌词面板失败: {error}");
                     }
                 }
                 "settings" => {
