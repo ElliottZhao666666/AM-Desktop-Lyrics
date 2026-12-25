@@ -41,6 +41,8 @@
       :duration-ms="durationMs"
       :lyrics="currentLyrics"
       :lyrics-state="lyricsState"
+      :auto-wrap="lyricsAutoWrap"
+      :double-line="lyricsDoubleLine"
       :auxiliary-mode="auxiliaryMode"
     />
   </div>
@@ -62,6 +64,7 @@ import LyricsPoolEditor from './components/LyricsPoolEditor.vue';
 import type {
   AppSettings,
   LyricsDocument,
+  LyricsLayout,
   LyricsAuxiliaryMode,
   LyricsLoadState,
   LyricsSnapshotPayload,
@@ -99,6 +102,8 @@ let lyricsTimeOffsetRevision = -1;
 const currentLyrics = ref<LyricsDocument | null>(null);
 const auxiliaryPreference = ref<LyricsAuxiliaryMode>('off');
 const followToolbarPointer = ref(true);
+const lyricsAutoWrap = ref(true);
+const lyricsDoubleLine = ref(false);
 const availableAuxiliary = computed(() => auxiliaryAvailability(currentLyrics.value));
 // null 使用通用设置，off 是用户本次运行明确选了关闭。
 const auxiliaryOverride = ref<LyricsAuxiliaryMode | null>(null);
@@ -119,6 +124,7 @@ let unlistenLyricsUpdate: UnlistenFn | null = null;
 let animationFrameId: number | null = null;
 let unlistenLockState: UnlistenFn | null = null;
 let unlistenSettings: UnlistenFn | null = null;
+let unlistenLayout: UnlistenFn | null = null;
 let unlistenLyricsTimeOffset: UnlistenFn | null = null;
 let unlistenAuxiliaryToggle: UnlistenFn | null = null;
 const displayPositionMs = computed(() => {
@@ -177,7 +183,13 @@ function toggleAuxiliary(requested: Exclude<LyricsAuxiliaryMode, 'off'>) {
     .catch(error => console.error('保存本次运行的歌词辅助显示状态失败', error));
 }
 
+function applyLayout(settings: LyricsLayout) {
+  lyricsAutoWrap.value = settings.lyricsAutoWrap !== false;
+  lyricsDoubleLine.value = !lyricsAutoWrap.value && !!settings.lyricsDoubleLine;
+}
+
 function applySettings(settings: AppSettings) {
+  applyLayout(settings);
   applyTheme(settings.themeCss);
   const preference = settings.lyricsAuxiliaryPreference === 'translation' || settings.lyricsAuxiliaryPreference === 'pronunciation'
     ? settings.lyricsAuxiliaryPreference : 'off';
@@ -272,6 +284,7 @@ onMounted(async () => {
     applyLyricsTimeOffset(event.payload);
   });
   let receivedSettingsEvent = false;
+  unlistenLayout = await listen<LyricsLayout>('lyrics-layout-preview', event => applyLayout(event.payload));
   unlistenSettings = await listen<AppSettings>('settings-changed', (event) => {
     receivedSettingsEvent = true;
     applySettings(event.payload);
@@ -324,6 +337,7 @@ onUnmounted(() => {
   unlistenLyricsUpdate?.();
   unlistenLockState?.();
   unlistenSettings?.();
+  unlistenLayout?.();
   unlistenLyricsTimeOffset?.();
   unlistenAuxiliaryToggle?.();
   if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);

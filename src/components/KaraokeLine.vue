@@ -18,11 +18,15 @@ import { computed, onMounted, onUnmounted, shallowRef, useId, watch } from 'vue'
 import type { LyricLine } from '../types';
 import { karaokeMasks, type GlyphRect, type KaraokeGeometry } from '../karaoke';
 
-const props = defineProps<{ line: LyricLine; positionMs: number }>();
+const props = defineProps<{ line: LyricLine; positionMs: number; singleRow?: boolean }>();
+const emit = defineEmits<{ measured: [geometry: KaraokeGeometry] }>();
 const clipId = `amdl-karaoke-${useId().replace(/[^a-zA-Z0-9_-]/g, '')}`;
 const normalText = shallowRef<HTMLElement | null>(null);
 const activeText = shallowRef<HTMLElement | null>(null);
-const text = computed(() => props.line.words.map((word) => word.text).join('') || props.line.text);
+const text = computed(() => {
+  const value = props.line.words.map((word) => word.text).join('') || props.line.text;
+  return props.singleRow ? value.replace(/[\r\n]/g, ' ') : value;
+});
 const geometry = shallowRef<KaraokeGeometry>({ width: 0, height: 0, padding: 32, words: [] });
 const masks = computed(() => karaokeMasks(props.line.words, geometry.value, props.positionMs));
 let resizeObserver: ResizeObserver | null = null;
@@ -65,11 +69,12 @@ function measure() {
   for (const rect of words.flat()) rowEnds.set(rect.y, Math.max(rowEnds.get(rect.y) ?? 0, rect.x + rect.width));
   for (const rect of words.flat()) rect.endsRow = rect.x + rect.width >= (rowEnds.get(rect.y) ?? width) - 0.01;
   geometry.value = { width, height, padding, words };
+  emit('measured', geometry.value);
 }
 function scheduleMeasure() {
   if (mounted && measurementFrame === null) measurementFrame = requestAnimationFrame(measure);
 }
-watch(() => props.line, scheduleMeasure, { flush: 'post' });
+watch([() => props.line, () => props.singleRow], scheduleMeasure, { flush: 'post' });
 onMounted(() => {
   mounted = true;
   resizeObserver = new ResizeObserver(scheduleMeasure);

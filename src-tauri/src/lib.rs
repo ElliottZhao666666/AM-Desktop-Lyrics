@@ -98,6 +98,10 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub lyrics_window_always_on_top: bool,
     #[serde(default = "default_true")]
+    pub lyrics_auto_wrap: bool,
+    #[serde(default)]
+    pub lyrics_double_line: bool,
+    #[serde(default = "default_true")]
     pub follow_toolbar_pointer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics_window_bounds: Option<LyricsWindowBounds>,
@@ -132,6 +136,8 @@ impl Default for AppSettings {
             lyrics_time_offset_ms: 0,
             remember_lyrics_window_bounds: false,
             lyrics_window_always_on_top: true,
+            lyrics_auto_wrap: true,
+            lyrics_double_line: false,
             follow_toolbar_pointer: true,
             lyrics_window_bounds: None,
         }
@@ -140,10 +146,14 @@ impl Default for AppSettings {
 
 fn read_settings_unlocked() -> Result<AppSettings, String> {
     serde_json::from_value(settings_store::read()?)
+        .map(normalize_settings)
         .map_err(|error| format!("设置解析失败: {error}"))
 }
 
 fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    if settings.lyrics_auto_wrap {
+        settings.lyrics_double_line = false;
+    }
     settings.local_cache_limit = settings.local_cache_limit.clamp(1, 50);
     settings.lyrics_max_retries = settings.lyrics_max_retries.min(5);
     if settings.theme_name.trim().is_empty() {
@@ -599,6 +609,25 @@ mod window_preferences_tests {
         assert!(restored.remember_lyrics_window_bounds);
         assert_eq!(restored.lyrics_window_bounds.unwrap().x, -1200);
         assert_eq!(restored.lyrics_time_offset_ms, -1500);
+    }
+
+    #[test]
+    fn lyrics_layout_defaults_to_wrapping_and_only_alternates_without_wrapping() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.lyrics_auto_wrap);
+        assert!(!legacy.lyrics_double_line);
+        for (wrap, double) in [(false, false), (false, true), (true, true)] {
+            let settings = normalize_settings(
+                serde_json::from_value(serde_json::json!({
+                    "lyricsAutoWrap": wrap,
+                    "lyricsDoubleLine": double,
+                }))
+                .unwrap(),
+            );
+            let saved = serde_json::to_value(settings).unwrap();
+            assert_eq!(saved["lyricsAutoWrap"], wrap);
+            assert_eq!(saved["lyricsDoubleLine"], !wrap && double);
+        }
     }
 
     #[test]

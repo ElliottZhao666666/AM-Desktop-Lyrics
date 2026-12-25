@@ -17,6 +17,14 @@
         <div class="setting-row"><div><strong>自动转换繁体歌词到简体</strong><p>显示歌词时自动转换为简体。</p></div><button class="switch" :class="{ on: settings.autoConvertTraditionalToSimplified }" role="switch" :aria-checked="settings.autoConvertTraditionalToSimplified" @click="settings.autoConvertTraditionalToSimplified = !settings.autoConvertTraditionalToSimplified"><span /></button></div>
         <div class="setting-row"><div><strong>保持歌词面板置顶</strong><p>让歌词面板保持在最前，锁定时解锁按钮显示在歌词上方。</p></div><button class="switch" :class="{ on: settings.lyricsWindowAlwaysOnTop }" role="switch" aria-label="保持歌词面板置顶" :aria-checked="settings.lyricsWindowAlwaysOnTop" @click="settings.lyricsWindowAlwaysOnTop = !settings.lyricsWindowAlwaysOnTop"><span /></button></div>
         <div class="setting-row">
+          <div><strong>歌词自动折行</strong><p>长句自动换行居中显示。关闭后，超出面板宽度的歌词会随播放进度横向滚动。</p></div>
+          <button class="switch" :class="{ on: settings.lyricsAutoWrap }" role="switch" aria-label="歌词自动折行" :aria-checked="settings.lyricsAutoWrap" @click="toggleLayout('wrap')"><span /></button>
+        </div>
+        <div class="setting-row" :class="{ 'layout-disabled': settings.lyricsAutoWrap }">
+          <div><strong>使用双行歌词</strong><p>关闭自动折行后可上下交替显示当前句和下一句。显示翻译或注音时暂停预览下一句。</p></div>
+          <button class="switch" :class="{ on: settings.lyricsDoubleLine }" role="switch" aria-label="使用双行歌词" :aria-checked="settings.lyricsDoubleLine" :disabled="settings.lyricsAutoWrap" @click="toggleLayout('double')"><span /></button>
+        </div>
+        <div class="setting-row">
           <div><strong>鼠标指针自动跟随上次点击的控制条按钮</strong><p>控制条重新排列时，指针跟随刚点击的按钮。主动移开鼠标即可停止跟随。</p></div>
           <button type="button" class="switch" :class="{ on: settings.followToolbarPointer }" role="switch" aria-label="鼠标指针自动跟随上次点击的控制条按钮" :aria-checked="!!settings.followToolbarPointer" @click="settings.followToolbarPointer = !settings.followToolbarPointer"><span /></button>
         </div>
@@ -194,7 +202,7 @@
 <script setup lang="ts">
 import { computed, customRef, onMounted, onUnmounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { message as showMessage, open, save } from '@tauri-apps/plugin-dialog';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ask } from '@tauri-apps/plugin-dialog';
@@ -224,6 +232,8 @@ const settings = ref<AppSettings>({
   lyricsTimeOffsetMs: 0,
   rememberLyricsWindowBounds: false,
   lyricsWindowAlwaysOnTop: true,
+  lyricsAutoWrap: true,
+  lyricsDoubleLine: false,
   followToolbarPointer: true,
   lyricsWindowBounds: null,
 });
@@ -344,6 +354,8 @@ async function reloadSettings() {
     if (loadedSettings.status === 'fulfilled') {
       const latestTopmost = settings.value.lyricsWindowAlwaysOnTop;
       settings.value = loadedSettings.value;
+      settings.value.lyricsAutoWrap ??= true;
+      settings.value.lyricsDoubleLine = !settings.value.lyricsAutoWrap && !!settings.value.lyricsDoubleLine;
       if (topmostEventVersion !== initialTopmostVersion) settings.value.lyricsWindowAlwaysOnTop = latestTopmost;
       lyricsOffsetInput.value = String(loadedSettings.value.lyricsTimeOffsetMs);
     } else message.value = String(loadedSettings.reason);
@@ -533,6 +545,23 @@ async function openLogDirectory() {
     message.value = String(error);
   }
 }
+function previewLayout() {
+  const { lyricsAutoWrap, lyricsDoubleLine } = settings.value;
+  void emitTo('main', 'lyrics-layout-preview', { lyricsAutoWrap, lyricsDoubleLine })
+    .catch(error => { message.value = String(error); });
+}
+
+function toggleLayout(option: 'wrap' | 'double') {
+  const current = settings.value;
+  if (option === 'wrap') {
+    current.lyricsAutoWrap = !current.lyricsAutoWrap;
+    current.lyricsDoubleLine = false;
+  } else if (!current.lyricsAutoWrap) {
+    current.lyricsDoubleLine = !current.lyricsDoubleLine;
+  }
+  previewLayout();
+}
+
 async function saveSettings() {
   settings.value.localCacheLimit = Math.max(1, Math.min(50, Math.round(settings.value.localCacheLimit || 10)));
   const rawLyricsTimeOffset: unknown = settings.value.lyricsTimeOffsetMs;
@@ -556,7 +585,10 @@ async function discardEdits() {
     applyLyricsTimeOffset(await invoke<RuntimeLyricsTimeOffset>('set_runtime_lyrics_time_offset', { offsetMs: offsetBeforeEdit, expectedRevision: lastOwnOffsetRevision }));
   }
   offsetBeforeEdit = null;
-  if (savedSettings) settings.value = JSON.parse(JSON.stringify(savedSettings));
+  if (savedSettings) {
+    settings.value = JSON.parse(JSON.stringify(savedSettings));
+    previewLayout();
+  }
   if (savedConfig) config.value = JSON.parse(JSON.stringify(savedConfig));
   if (latestLyricsTimeOffset.revision >= 0) applyLyricsTimeOffset(latestLyricsTimeOffset);
   hydrateTheme();
@@ -611,6 +643,8 @@ async function checkForUpdates() {
 .settings-content { min-width: 0; flex: 1; padding: 28px 34px 22px; box-sizing: border-box; display: flex; flex-direction: column; }.settings-header { padding-bottom: 18px; border-bottom: 1px solid #dedee3; }.eyebrow { margin: 0 0 5px; color: #c13a7c; font-size: 11px; font-weight: 700; }.settings-header h1 { margin: 0; font-size: 22px; }.settings-list { padding-top: 8px; }.setting-row { min-height: 76px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid #e1e1e5; }.setting-row strong { font-size: 14px; }.setting-row p { margin: 6px 0 0; color: #85858e; font-size: 12px; }.switch { width: 38px; height: 22px; padding: 2px; border: 0; border-radius: 12px; background: #c6c6cc; cursor: pointer; }.switch span { display: block; width: 18px; height: 18px; border-radius: 50%; background: white; transition: transform .18s; }.switch.on { background: #d53e8b; }.switch.on span { transform: translateX(16px); }
 .sources-workspace { flex: 1; min-height: 0; overflow-y: auto; padding-top: 14px; }.sources-intro strong { font-size: 15px; }.sources-intro p, .token-panel p { margin: 6px 0 14px; color: #85858e; font-size: 12px; }.source-list { display: grid; gap: 8px; }.source-card { min-height: 62px; display: flex; align-items: center; gap: 13px; padding: 0 14px; background: #fff; border: 1px solid #e0e0e5; border-radius: 8px; }.source-card.disabled { opacity: .55; }.source-order { width: 25px; height: 25px; display: grid; place-items: center; border-radius: 50%; color: #bd2c76; background: #f9e5f0; font-size: 12px; font-weight: 700; }.source-info { flex: 1; min-width: 0; }.source-info strong { font-size: 13px; }.source-info p { margin: 4px 0 0; color: #85858e; font-size: 11px; }.source-card .text-command { margin-right: 8px; }.token-panel { display: grid; gap: 10px; margin-top: 14px; padding: 16px; background: #fff; border: 1px solid #dedee3; border-radius: 8px; }.token-panel label { display: grid; gap: 5px; color: #777780; font-size: 11px; }.token-panel input { height: 32px; box-sizing: border-box; padding: 0 8px; border: 1px solid #cfcfd5; border-radius: 4px; }.token-panel .text-command { justify-self: start; padding: 0; }.token-panel p { margin: 0; }
 .settings-list { flex: 1; min-height: 0; overflow-y: auto; }
+.layout-disabled > div, .switch:disabled { opacity: .55; }
+.switch:disabled { cursor: not-allowed; }
 .preference-select { width: 250px; max-width: 48%; padding: 8px; border: 1px solid #cfcfd5; border-radius: 5px; background: #fff; color: #55555e; font-size: 12px; }
 .settings-header, .settings-footer { flex-shrink: 0; }
 .token-expiry-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
