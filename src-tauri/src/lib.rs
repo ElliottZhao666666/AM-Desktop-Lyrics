@@ -21,6 +21,8 @@ pub mod media;
 pub mod playback;
 pub mod settings_store;
 mod shortcuts;
+#[cfg(windows)]
+mod taskbar;
 mod window_geometry;
 mod window_stack;
 
@@ -295,13 +297,15 @@ fn set_runtime_lyrics_auxiliary(
     window: tauri::WebviewWindow,
     mode: domain::LyricsAuxiliaryPreference,
 ) -> Result<(), String> {
-    if window.label() != "main" {
+    if !matches!(window.label(), "main" | "taskbar") {
         return Err("只能从歌词面板切换翻译或注音".into());
     }
     *LYRICS_AUXILIARY_OVERRIDE
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(mode);
-    Ok(())
+    window
+        .emit("lyrics-auxiliary-changed", mode)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -559,6 +563,8 @@ fn apply_window_lock(
     }
 
     state.locked.store(locked, Ordering::SeqCst);
+    #[cfg(windows)]
+    taskbar::refresh(app);
     state
         .menu_item
         .set_checked(locked)
@@ -754,6 +760,10 @@ fn show_main_window(app: &AppHandle) {
 
 #[tauri::command]
 fn hide_lyrics(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    if taskbar::set_visible(&app, Some(false)) {
+        return Ok(());
+    }
     window_stack::hide_unlock(&app)?;
     app.get_webview_window("main")
         .ok_or("找不到歌词面板")?
@@ -762,6 +772,10 @@ fn hide_lyrics(app: AppHandle) -> Result<(), String> {
 }
 
 fn toggle_lyrics_visibility(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    if taskbar::set_visible(app, None) {
+        return Ok(());
+    }
     let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
     if window.is_visible().map_err(|e| e.to_string())? {
         return hide_lyrics(app.clone());
@@ -770,6 +784,10 @@ fn toggle_lyrics_visibility(app: &AppHandle) -> Result<(), String> {
 }
 
 fn show_lyrics_window(app: &AppHandle, focus: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if taskbar::set_visible(app, Some(true)) {
+        return Ok(());
+    }
     // 显示与窗口样式必须在同一 UI 任务内修改，避免框架可见状态与 HWND 脱节。
     let (tx, rx) = std::sync::mpsc::channel();
     let ui = app.clone();
@@ -1032,11 +1050,17 @@ pub fn run() {
                 None::<&str>,
             )?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 AMDL", true, None::<&str>)?;
+            #[cfg(windows)]
+            let taskbar_menu = taskbar::Menu::new(app.handle())?;
             let menu = Menu::with_items(
                 app,
                 &[
                     &lock_item,
                     &topmost_item,
+                    #[cfg(windows)]
+                    &taskbar_menu.toggle,
+                    #[cfg(windows)]
+                    &taskbar_menu.widths,
                     &center_position_item,
                     &reset_position_item,
                     &show_main_interface_item,
@@ -1068,6 +1092,10 @@ pub fn run() {
             let menu_app = app.handle().clone();
             let menu_lock_item = lock_item.clone();
             app.on_menu_event(move |_app, event| match event.id().as_ref() {
+                #[cfg(windows)]
+                id if id == "taskbar-demo" || id.starts_with("bar-width-") => {
+                    taskbar_menu.handle(&menu_app, id)
+                }
                 "lock" => {
                     let checked = menu_lock_item.is_checked().unwrap_or(false);
                     let state = menu_app.state::<WindowLockState>();
@@ -1201,6 +1229,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            taskbar::taskbar_view,
             media::smtc::get_media_snapshot,
             media::smtc::play_pause,
             media::smtc::next_track,

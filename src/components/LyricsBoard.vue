@@ -9,6 +9,7 @@
       </template>
       <template v-else-if="displayLines.length">
         <LyricsLineGroup v-for="row in displayLines" :key="`${row.entry.index}-${row.entry.line.begin_ms}-${row.entry.line.text}`"
+          :class="{ 'taskbar-preview': compact && row.preview }"
           :style="alternate ? { gridRow: row.slot + 1 } : undefined"
           :line="row.entry.line" :end-ms="row.entry.end" :preview="row.preview"
           :position-ms="positionMs" :auto-wrap="autoWrap" :auxiliary-mode="auxiliaryMode ?? 'off'" />
@@ -35,6 +36,7 @@ const props = withDefaults(defineProps<{
   auxiliaryMode?: LyricsAuxiliaryMode;
   autoWrap?: boolean;
   doubleLine?: boolean;
+  compact?: boolean;
 }>(), { autoWrap: true, doubleLine: false });
 
 const alternate = computed(() => !props.autoWrap && props.doubleLine && (!props.auxiliaryMode || props.auxiliaryMode === 'off'));
@@ -95,7 +97,9 @@ const displayLines = computed(() => {
   if (index < 0) return [];
   // 短句间隙及尾奏保留上一句，逐字歌词的进度会自然停在全部高亮。
   const held = alternate.value ? timeline.value[index].lastEndingIndex : index;
-  const entries = currentLines.value.length ? currentLines.value : [timeline.value[held]];
+  let entries = currentLines.value.length ? currentLines.value : [timeline.value[held]];
+  // 任务栏固定两行高度，辅助行占用第二行。桌面模式仍允许三句同时演唱。
+  if (props.compact) entries = entries.slice(alternate.value ? -2 : -1);
   const rows = entries.map(entry => ({ entry, slot: entry.slot, preview: false }));
   if (!alternate.value) return rows;
   if (rows.length === 3) rows[2].slot = 2;

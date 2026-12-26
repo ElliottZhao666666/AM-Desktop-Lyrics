@@ -51,6 +51,7 @@ import type { AuxiliaryAvailability } from '../localization';
 import type { LyricsAuxiliaryMode } from '../types';
 
 const props = defineProps<{
+  compact?: boolean;
   show: boolean;
   title: string;
   artist: string;
@@ -165,7 +166,7 @@ function formatTime(ms: number): string {
   return `${Math.floor(totalSeconds / 60)}:${(totalSeconds % 60).toString().padStart(2, '0')}`;
 }
 async function startWindowDrag(event: MouseEvent) {
-  if (event.button !== 0) return;
+  if (props.compact || event.button !== 0) return;
   try {
     await getCurrentWindow().startDragging();
   } catch (error) {
