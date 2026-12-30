@@ -473,6 +473,11 @@ const onHide = async () => {
 .taskbar-lyrics[data-lines="left"] :deep(.single-row .row-content) { margin-left: 0; }
 .taskbar-lyrics[data-lines="right"] :deep(.single-row .row-content) { margin-right: 0; }
 .taskbar-lyrics :deep(.amdl-lyrics-stack) { width: fit-content; max-width: 100%; transition: none; row-gap: 1px; opacity: 1; transform: none; }
+/* 按窗口实际逻辑高度适配小任务栏，同步覆盖不同 DPI 的显示器。 */
+@media (max-height: 42px) {
+  .taskbar-lyrics :deep(.amdl-lyrics-stack) { row-gap: 0; }
+  .taskbar-lyrics :deep(.amdl-lyrics) { line-height: 1.16; }
+}
 .taskbar-lyrics :deep(.amdl-lyrics-stack > .amdl-lyric-line) {
   white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
 }

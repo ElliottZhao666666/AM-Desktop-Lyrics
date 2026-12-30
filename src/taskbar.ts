@@ -1,6 +1,7 @@
 export type Align = 'left' | 'center' | 'right';
 export interface TaskbarConfig {
   enabled: boolean;
+  monitor: number;
   side: 'left' | 'right';
   width: number;
   style: 'system' | 'dark' | 'light';
@@ -11,5 +12,5 @@ export interface TaskbarConfig {
 }
 
 export function defaultTaskbar(): TaskbarConfig {
-  return { enabled: false, side: 'left', width: 0, style: 'system', panel: 'center', block: 'center', lines: 'center', doubleLine: true };
+  return { enabled: false, monitor: 0, side: 'left', width: 0, style: 'system', panel: 'center', block: 'center', lines: 'center', doubleLine: true };
 }

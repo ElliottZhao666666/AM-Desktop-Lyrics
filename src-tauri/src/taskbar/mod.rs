@@ -23,11 +23,8 @@ static POPUP: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Placement> = Mutex::new(Placement::Desktop);
 static CONFIG: std::sync::LazyLock<Mutex<Config>> =
     std::sync::LazyLock::new(|| Mutex::new(Config::default()));
-static ENV: Mutex<Environment> = Mutex::new(Environment {
-    supported: false,
-    centered: false,
-    horizontal: false,
-});
+static ENV: std::sync::LazyLock<Mutex<Environment>> =
+    std::sync::LazyLock::new(|| Mutex::new(Environment::default()));
 // 指针跨越两个独立窗口时，用更新的进入事件取消旧窗口的延迟收起。
 static HOVER: AtomicU64 = AtomicU64::new(0);
 static CONTROLS_READY: AtomicBool = AtomicBool::new(false);
@@ -62,6 +59,7 @@ enum Ink {
 pub struct Config {
     enabled: bool,
     side: Side,
+    monitor: u32,
     width: i32,
     style: Ink,
     panel: Align,
@@ -74,6 +72,7 @@ impl Default for Config {
         Self {
             enabled: false,
             side: Side::Left,
+            monitor: 0,
             width: 0,
             style: Ink::System,
             panel: Align::Center,
@@ -115,7 +114,7 @@ fn valid_width(w: i32) -> bool {
 #[tauri::command]
 pub fn taskbar_status() -> (Config, Environment) {
     let c = *CONFIG.lock().unwrap();
-    let env = *ENV.lock().unwrap();
+    let env = ENV.lock().unwrap().clone();
     (c, env)
 }
 
@@ -139,7 +138,10 @@ pub fn toggle(app: &AppHandle) -> Result<(), String> {
     result
 }
 fn apply(app: &AppHandle, c: Config) -> Result<(), String> {
-    let env = *ENV.lock().unwrap();
+    let env = ENV.lock().unwrap().clone();
+    if c.enabled && (env.auto_hide || probe::auto_hide()) {
+        return Err("请先关闭 Windows 的自动隐藏任务栏".into());
+    }
     if c.enabled && !(env.supported && env.horizontal) {
         return Err("需要新版 Windows 11 的顶部或底部任务栏".into());
     }
@@ -158,6 +160,8 @@ fn apply(app: &AppHandle, c: Config) -> Result<(), String> {
     if c.enabled {
         RECHECK.store(true, SeqCst);
     } else if previous {
+        probe::watch_layer(None, None);
+        *LAST.lock().unwrap() = Placement::Desktop;
         dismiss(app);
         if let Some(w) = app.get_webview_window("taskbar") {
             let _ = w.hide();
@@ -172,20 +176,50 @@ fn apply(app: &AppHandle, c: Config) -> Result<(), String> {
 fn monitor(app: AppHandle) {
     while !EXIT_REQUESTED.load(SeqCst) {
         let result = Probe::run(|probe| {
+            let mut misses = 0;
             while !EXIT_REQUESTED.load(SeqCst) {
                 let c = *CONFIG.lock().unwrap();
                 let mut env = Environment::default();
-                let place = probe.measure(c, &mut env).unwrap_or(Placement::Desktop);
+                let measured = probe.measure(c, &mut env);
+                let mut place = measured.unwrap_or(Placement::Desktop);
+                // Explorer 打开浮层时，UIA 可能短暂返回不完整的树。保留上一帧，连续失败才回退。
+                if c.enabled && !env.auto_hide && place == Placement::Desktop {
+                    if let Placement::Dock(slot) = *LAST.lock().unwrap() {
+                        if misses < 2 || probe::menu_active(slot) {
+                            misses += 1;
+                            place = Placement::Dock(slot);
+                            env = ENV.lock().unwrap().clone();
+                        }
+                    }
+                } else {
+                    misses = 0;
+                }
                 if c != *CONFIG.lock().unwrap() {
                     continue;
                 }
                 if env != *ENV.lock().unwrap() {
-                    *ENV.lock().unwrap() = env;
+                    *ENV.lock().unwrap() = env.clone();
                     let _ = app
                         .state::<Menu>()
                         .0
-                        .set_enabled(env.supported && env.horizontal);
-                    let _ = app.emit_to("settings", "taskbar-environment", env);
+                        .set_enabled(env.supported && env.horizontal && !env.auto_hide);
+                    let _ = app.emit_to("settings", "taskbar-environment", &env);
+                }
+                if env.auto_hide && c.enabled {
+                    let ui = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        let mut current = *CONFIG.lock().unwrap();
+                        if current.enabled {
+                            current.enabled = false;
+                            if let Err(e) = apply(&ui, current) {
+                                eprintln!("[任务栏] 关闭任务栏歌词失败: {e}");
+                                *LAST.lock().unwrap() = Placement::Desktop;
+                                refresh(&ui);
+                            }
+                        }
+                    });
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
                 }
                 if !c.enabled {
                     // 未启用时降低检测频率，打开设置后及时重新检查。
@@ -214,12 +248,15 @@ fn monitor(app: AppHandle) {
                 if changed || recheck {
                     println!("[任务栏] 布局 {place:?}");
                     refresh(&app);
-                } else if matches!(place, Placement::Dock(_))
-                    && !HIDDEN.load(SeqCst)
-                    && !POPUP.load(SeqCst)
-                {
-                    if let Some(w) = app.get_webview_window("taskbar") {
-                        probe::keep_above_bar(&w);
+                }
+                if let Placement::Dock(slot) = place {
+                    if !HIDDEN.load(SeqCst) {
+                        if let Some(hwnd) = app
+                            .get_webview_window("taskbar")
+                            .and_then(|w| w.hwnd().ok())
+                        {
+                            probe::keep_above_bar(hwnd, slot.bar);
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(700));
@@ -258,6 +295,7 @@ pub fn refresh(app: &AppHandle) {
             return;
         }
         if let Err(e) = render(&ui) {
+            probe::watch_layer(None, None);
             eprintln!("[任务栏] 无法显示，恢复桌面歌词: {e}");
             if let Some(w) = ui.get_webview_window("taskbar") {
                 let _ = w.hide();
@@ -288,6 +326,7 @@ fn render(app: &AppHandle) -> Result<(), String> {
         main.hide().map_err(|e| e.to_string())
     };
     let Placement::Dock(slot) = place else {
+        probe::watch_layer(None, None);
         if let Some(w) = app.get_webview_window("taskbar") {
             let _ = w.hide();
         }
@@ -329,14 +368,15 @@ fn render(app: &AppHandle) -> Result<(), String> {
     }
     let locked = app.state::<WindowLockState>().locked.load(SeqCst);
     let (x, y, width, height) = geometry(slot, false);
-    w.set_size(PhysicalSize::new(width as u32, height as u32))
-        .map_err(|e| e.to_string())?;
     w.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+    w.set_size(PhysicalSize::new(width as u32, height as u32))
         .map_err(|e| e.to_string())?;
     w.emit_to("taskbar", "taskbar-layout", slot.light)
         .map_err(|e| e.to_string())?;
     window_stack::set_cursor_passthrough(&w, locked)?;
     hide_main()?;
+    probe::watch_layer(w.hwnd().ok(), Some(slot));
     window_stack::show_without_activation(&w)
 }
 
@@ -346,8 +386,8 @@ fn geometry(s: Slot, popup: bool) -> (i32, i32, i32, i32) {
     }
     let width = (640 * s.dpi / 96).min(s.screen);
     let height = 44 * s.dpi / 96;
-    let x = (s.x + (s.width - width) / 2).clamp(0, s.screen - width);
-    let y = if s.y >= height {
+    let x = (s.x + (s.width - width) / 2).clamp(s.origin.0, s.origin.0 + s.screen - width);
+    let y = if s.y - s.origin.1 >= height {
         s.y - height
     } else {
         s.y + s.height
@@ -405,9 +445,9 @@ fn controls(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     let (x, y, width, height) = geometry(slot, true);
-    w.set_size(PhysicalSize::new(width as u32, height as u32))
-        .map_err(|e| e.to_string())?;
     w.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+    w.set_size(PhysicalSize::new(width as u32, height as u32))
         .map_err(|e| e.to_string())?;
     window_stack::show_without_activation(&w)
 }

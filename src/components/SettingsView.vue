@@ -89,6 +89,13 @@
           <button class="switch" role="switch" aria-label="启用任务栏歌词" :aria-checked="bar.enabled" :class="{ on: bar.enabled }" @click="changeBar({ enabled: !bar.enabled })"><span /></button>
         </div>
         <div class="setting-row">
+          <div><strong>显示器</strong><p>连接多台显示器并在 Windows 中开启“在所有显示器上显示任务栏”后可选，否则使用主显示器。</p></div>
+          <select class="preference-select" aria-label="显示器" :disabled="!environment.multiple" :value="selectedMonitor" @change="changeBar({ monitor: Number(($event.target as HTMLSelectElement).value) })">
+            <option :value="0">主显示器{{ environment.displays?.length ? '（' + environment.displays[0] + '）' : '' }}</option>
+            <option v-for="id in environment.displays?.slice(1)" :key="id" :value="id">显示器 {{ id }}</option>
+          </select>
+        </div>
+        <div class="setting-row">
           <div><strong>歌词位置</strong><p>任务图标居中时可选择左右两侧。图标靠左时，歌词固定在右侧。</p></div>
           <select class="preference-select" aria-label="歌词位置" :disabled="!environment.centered" :value="environment.centered ? bar.side : 'right'" @change="changeBar({ side: ($event.target as HTMLSelectElement).value as TaskbarConfig['side'] })">
             <option value="left">任务栏左侧</option><option value="right">任务栏右侧</option>
@@ -256,9 +263,12 @@ import appIcon from '../../app-icon.png';
 import { defaultTaskbar, type TaskbarConfig } from '../taskbar';
 const bar = ref(defaultTaskbar());
 const savingBar = ref(false);
-const environment = ref({ supported: false, horizontal: true, centered: true });
-const available = computed(() => environment.value.supported && environment.value.horizontal);
-const barHint = computed(() => !environment.value.supported
+const environment = ref({ supported: false, horizontal: true, centered: true, auto_hide: false, multiple: false, displays: [] as number[] });
+const selectedMonitor = computed(() => environment.value.multiple && environment.value.displays.slice(1).includes(bar.value.monitor) ? bar.value.monitor : 0);
+const available = computed(() => environment.value.supported && environment.value.horizontal && !environment.value.auto_hide);
+const barHint = computed(() => environment.value.auto_hide
+  ? '任务栏歌词已停用。请先在 Windows 任务栏行为中关闭“自动隐藏任务栏”。'
+  : !environment.value.supported
   ? '仅支持 Windows 11 新版资源管理器的顶部或底部任务栏。当前未识别到兼容的任务栏。'
   : !environment.value.horizontal ? '请先在 Windows 任务栏设置中将任务栏移至屏幕顶部或底部。'
   : '仅支持 Windows 11 新版任务栏的顶部或底部。更改自动保存，悬停歌词可打开控制条。');
