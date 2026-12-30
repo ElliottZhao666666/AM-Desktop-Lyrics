@@ -202,8 +202,7 @@ impl Probe {
             env.horizontal = bounds.right - bounds.left > bounds.bottom - bounds.top;
             let obscured = !IsWindowVisible(bar).as_bool()
                 || bounds.top >= monitor.bottom - 3
-                || bounds.bottom <= monitor.top + 3
-                || fullscreen(monitor);
+                || bounds.bottom <= monitor.top + 3;
             let root = self.0.ElementFromHandle(bar)?;
             let cache = self.0.CreateCacheRequest()?;
             for property in [
@@ -421,12 +420,13 @@ pub fn keep_above_bar(hwnd: HWND, bar: isize) {
         if !IsWindowVisible(hwnd).as_bool() {
             return;
         }
+        let foreground = GetForegroundWindow();
         let mut current = hwnd;
         for _ in 0..128 {
             let Ok(prev) = GetWindow(current, GW_HWNDPREV) else {
                 break;
             };
-            if prev.0 as isize == bar {
+            if prev.0 as isize == bar || (prev == foreground && shell_surface(prev)) {
                 let _ = SetWindowPos(
                     hwnd,
                     Some(HWND_TOPMOST),
@@ -479,28 +479,79 @@ fn shell_surface(hwnd: HWND) -> bool {
     }
 }
 
-fn fullscreen(monitor: RECT) -> bool {
+fn covers_screen(client: RECT, monitor: RECT) -> bool {
+    client.left <= monitor.left
+        && client.top <= monitor.top
+        && client.right >= monitor.right
+        && client.bottom >= monitor.bottom
+}
+
+// 用客户区排除普通最大化窗口的不可见边框，并兼容横跨多块屏幕的截图覆盖层。
+pub fn fullscreen(target: isize) -> Option<bool> {
+    use windows::Win32::{Foundation::POINT, Graphics::Gdi::ClientToScreen};
     unsafe {
         let hwnd = GetForegroundWindow();
-        let mut r = RECT::default();
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let (_, monitor) = display(HWND(target as _))?;
         let mut name = [0; 128];
         let n = GetClassNameW(hwnd, &mut name) as usize;
-        !matches!(
+        if matches!(
             String::from_utf16_lossy(&name[..n]).as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "#32768"
-        ) && !IsZoomed(hwnd).as_bool()
-            && GetWindowRect(hwnd, &mut r).is_ok()
-            && r.left <= monitor.left
-            && r.top <= monitor.top
-            && r.right >= monitor.right
-            && r.bottom >= monitor.bottom
-            && !shell_surface(hwnd)
+        ) {
+            return Some(false);
+        }
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        GetClientRect(hwnd, &mut client).ok()?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() {
+            return None;
+        }
+        client.left += origin.x;
+        client.top += origin.y;
+        client.right += origin.x;
+        client.bottom += origin.y;
+        Some(covers_screen(client, monitor) && !shell_surface(hwnd))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn screenshot_overlay_and_maximized_client_are_distinct() {
+        let monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        assert!(covers_screen(monitor, monitor));
+        assert!(covers_screen(
+            RECT {
+                right: 1920,
+                ..monitor
+            },
+            monitor
+        ));
+        assert!(!covers_screen(
+            RECT {
+                bottom: 1032,
+                ..monitor
+            },
+            monitor
+        ));
+        assert!(!covers_screen(
+            RECT {
+                left: 0,
+                right: 1920,
+                ..monitor
+            },
+            monitor
+        ));
+    }
     #[test]
     fn placement_avoids_widgets_apps_and_notification_area() {
         let mut spans = [(8, 198), (570, 736), (736, 1341)];

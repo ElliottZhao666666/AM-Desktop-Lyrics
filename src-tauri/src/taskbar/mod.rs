@@ -16,6 +16,7 @@ use tauri::{
 };
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static RECHECK: AtomicBool = AtomicBool::new(false);
@@ -107,6 +108,37 @@ pub fn initialize(app: &AppHandle) -> tauri::Result<CheckMenuItem<Wry>> {
 pub fn start(app: &AppHandle) {
     let handle = app.clone();
     std::thread::spawn(move || monitor(handle));
+    if let Some(main) = app.get_webview_window("main").and_then(|w| w.hwnd().ok()) {
+        let desktop = main.0 as isize;
+        let ui = app.clone();
+        std::thread::spawn(move || {
+            // 独立于 Explorer UIA 轮询，桌面模式和任务栏模式共用临时隐藏状态。
+            while !EXIT_REQUESTED.load(SeqCst) {
+                let target = match *LAST.lock().unwrap() {
+                    Placement::Dock(slot) if ENABLED.load(SeqCst) => slot.bar,
+                    _ => desktop,
+                };
+                if let Some(active) = probe::fullscreen(target) {
+                    if FULLSCREEN.swap(active, SeqCst) != active {
+                        let app = ui.clone();
+                        let _ = ui.run_on_main_thread(move || {
+                            if ENABLED.load(SeqCst) {
+                                refresh(&app);
+                            } else if FULLSCREEN.load(SeqCst) {
+                                let _ = window_stack::hide_unlock(&app);
+                                if let Some(w) = app.get_webview_window("main") {
+                                    let _ = w.hide();
+                                }
+                            } else if !HIDDEN.load(SeqCst) {
+                                restore(&app);
+                            }
+                        });
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
 }
 fn valid_width(w: i32) -> bool {
     matches!(w, 0 | 160 | 200 | 230 | 260 | 300 | 360 | 420)
@@ -278,6 +310,9 @@ pub fn set_visible(app: &AppHandle, visible: Option<bool>) -> bool {
             HIDDEN.fetch_xor(true, SeqCst);
         }
     }
+    if FULLSCREEN.load(SeqCst) {
+        return true;
+    }
     if !ENABLED.load(SeqCst) {
         return false;
     }
@@ -308,6 +343,9 @@ pub fn refresh(app: &AppHandle) {
 }
 
 fn restore(app: &AppHandle) {
+    if FULLSCREEN.load(SeqCst) || HIDDEN.load(SeqCst) {
+        return;
+    }
     if let Err(e) = crate::show_lyrics_window_on_main_thread(app, false) {
         eprintln!("[任务栏] 恢复桌面歌词失败: {e}");
     }
@@ -315,7 +353,7 @@ fn restore(app: &AppHandle) {
 
 fn render(app: &AppHandle) -> Result<(), String> {
     dismiss(app);
-    let place = if HIDDEN.load(SeqCst) {
+    let place = if HIDDEN.load(SeqCst) || FULLSCREEN.load(SeqCst) {
         Placement::Hidden
     } else {
         *LAST.lock().unwrap()
@@ -330,7 +368,7 @@ fn render(app: &AppHandle) -> Result<(), String> {
         if let Some(w) = app.get_webview_window("taskbar") {
             let _ = w.hide();
         }
-        if !HIDDEN.load(SeqCst) {
+        if place == Placement::Desktop {
             restore(app);
         } else {
             hide_main()?;
@@ -405,6 +443,7 @@ fn controls(app: &AppHandle) -> Result<(), String> {
     if !POPUP.load(SeqCst)
         || !ENABLED.load(SeqCst)
         || HIDDEN.load(SeqCst)
+        || FULLSCREEN.load(SeqCst)
         || app.state::<WindowLockState>().locked.load(SeqCst)
     {
         return Ok(());
