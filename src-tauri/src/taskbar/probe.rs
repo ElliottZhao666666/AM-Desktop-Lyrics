@@ -1,4 +1,5 @@
 //! 只读探测 Explorer 主任务栏。所有 UIA 对象仅在专用 MTA 线程上创建和释放。
+use super::{Align, Config, Side};
 use windows::{
     core::{w, Result},
     Win32::{
@@ -36,18 +37,56 @@ pub enum Placement {
     Desktop,
 }
 
-// 只允许完整宽度落在连续空隙中。包含天气、搜索框和溢出按钮的所有区间均不可用。
-fn gap(right: i32, spans: &mut [(i32, i32)], width: i32, margin: i32) -> Option<i32> {
-    spans.sort_unstable();
-    let mut left = 0;
-    for &(start, end) in spans.iter().chain(std::iter::once(&(right, right))) {
-        let start = start.min(right);
-        if start - left >= width + 2 * margin {
-            return Some(left + (start - left - width) / 2);
-        }
-        left = left.max(end);
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Environment {
+    pub supported: bool,
+    pub horizontal: bool,
+    pub centered: bool,
+}
+
+fn fit(left: i32, right: i32, dpi: i32, c: Config) -> Option<(i32, i32)> {
+    let margin = 8 * dpi / 96;
+    let available = right - left - 2 * margin;
+    if available < 120 * dpi / 96 {
+        return None;
     }
-    None
+    let width = if c.width == 0 {
+        available
+    } else {
+        available.min(c.width * dpi / 96)
+    };
+    let rest = available - width;
+    let offset = match c.panel {
+        Align::Left => 0,
+        Align::Center => rest / 2,
+        Align::Right => rest,
+    };
+    Some((left + margin + offset, width))
+}
+
+fn region(spans: &mut [(i32, i32)], start: i32, last: i32, tray: i32, left: bool) -> (i32, i32) {
+    if left {
+        return (
+            spans
+                .iter()
+                .filter(|(x, _)| *x < start)
+                .map(|(_, r)| *r)
+                .max()
+                .unwrap_or(0),
+            start,
+        );
+    }
+    // 右侧还可能有溢出按钮和天气，在应用与通知区之间选最大的连续空位。
+    spans.sort_unstable();
+    let mut best = (last, last);
+    let mut cursor = last;
+    for &(x, end) in spans.iter().chain(std::iter::once(&(tray, tray))) {
+        if x.min(tray) - cursor > best.1 - best.0 {
+            best = (cursor, x.min(tray));
+        }
+        cursor = cursor.max(end);
+    }
+    best
 }
 
 pub struct Probe(IUIAutomation);
@@ -67,7 +106,7 @@ impl Probe {
         }
     }
 
-    pub fn measure(&self, logical_width: i32) -> Result<Placement> {
+    pub fn measure(&self, config: Config, env: &mut Environment) -> Result<Placement> {
         unsafe {
             let bar = FindWindowW(w!("Shell_TrayWnd"), None)?;
             let mut bounds = RECT::default();
@@ -75,16 +114,16 @@ impl Probe {
             let screen = GetSystemMetrics(SM_CXSCREEN);
             let bottom = GetSystemMetrics(SM_CYSCREEN);
             let dpi = GetDpiForWindow(bar) as i32;
-            if dpi <= 0 || bounds.right - bounds.left < bounds.bottom - bounds.top {
-                return Ok(Placement::Desktop);
-            }
-            if !IsWindowVisible(bar).as_bool()
+            env.horizontal = bounds.right - bounds.left > bounds.bottom - bounds.top;
+            env.centered = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+                .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced")
+                .and_then(|k| k.get_value::<u32, _>("TaskbarAl"))
+                .unwrap_or(1)
+                != 0;
+            let obscured = !IsWindowVisible(bar).as_bool()
                 || bounds.top >= bottom - 3
                 || bounds.bottom <= 3
-                || fullscreen(screen, bottom)
-            {
-                return Ok(Placement::Hidden);
-            }
+                || fullscreen(screen, bottom);
             let root = self.0.ElementFromHandle(bar)?;
             let cache = self.0.CreateCacheRequest()?;
             for property in [
@@ -102,11 +141,15 @@ impl Probe {
             )?;
             let mut frame = None;
             let mut tray = None;
-            let mut start = false;
-            let mut apps = false;
+            let mut start = None;
+            let mut apps = None::<i32>;
             let mut spans = Vec::new();
             for i in 0..elements.Length()? {
                 let el = elements.GetElement(i)?;
+                let class = el.CachedClassName()?.to_string();
+                if class == "Taskbar.TaskbarFrameAutomationPeer" {
+                    env.supported = true;
+                }
                 let r = el.CachedBoundingRectangle()?;
                 if r.right <= r.left
                     || r.bottom <= r.top
@@ -115,7 +158,7 @@ impl Probe {
                 {
                     continue;
                 }
-                let class = el.CachedClassName()?.to_string();
+
                 let id = el.CachedAutomationId()?.to_string();
                 if class == "Taskbar.TaskbarFrameAutomationPeer" {
                     frame = Some(r);
@@ -123,8 +166,12 @@ impl Probe {
                 if class == "TrayNotifyWnd" {
                     tray = Some(r.left);
                 }
-                start |= id == "StartButton";
-                apps |= class.starts_with("Taskbar.TaskListButton");
+                if id == "StartButton" {
+                    start = Some(r.left);
+                }
+                if class.starts_with("Taskbar.TaskListButton") {
+                    apps = Some(apps.unwrap_or(0).max(r.right));
+                }
                 let kind = el.CachedControlType()?;
                 if kind == UIA_ButtonControlTypeId
                     || kind == UIA_EditControlTypeId
@@ -137,19 +184,38 @@ impl Probe {
                     spans.push((r.left, r.right));
                 }
             }
-            let (Some(frame), Some(right), true) = (frame, tray, start && apps) else {
+            if !env.supported || !env.horizontal || dpi <= 0 {
+                return Ok(Placement::Desktop);
+            }
+            if obscured {
+                return Ok(Placement::Hidden);
+            }
+            let (Some(frame), Some(tray), Some(start), Some(last)) = (frame, tray, start, apps)
+            else {
                 return Ok(Placement::Desktop);
             };
             let height = frame.bottom - frame.top;
             if frame.bottom > bottom + 1 || frame.top < -1 {
                 return Ok(Placement::Hidden);
             }
-            if height < 32 * dpi / 96 || height > 90 * dpi / 96 || frame.left != 0 || right > screen
+            env.horizontal = frame.top <= 1 || frame.bottom >= bottom - 1;
+            if !env.horizontal
+                || height < 32 * dpi / 96
+                || height > 90 * dpi / 96
+                || frame.left != 0
+                || tray > screen
+                || last > tray
             {
                 return Ok(Placement::Desktop);
             }
-            let width = logical_width * dpi / 96;
-            let Some(x) = gap(right, &mut spans, width, 10 * dpi / 96) else {
+            let (left, right) = region(
+                &mut spans,
+                start,
+                last,
+                tray,
+                env.centered && config.side == Side::Left,
+            );
+            let Some((x, width)) = fit(left, right, dpi, config) else {
                 return Ok(Placement::Desktop);
             };
             let light = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
@@ -224,22 +290,37 @@ mod tests {
     use super::*;
     #[test]
     fn placement_avoids_widgets_apps_and_notification_area() {
-        let mut centered = [(570, 736), (736, 1341), (8, 198)];
-        assert_eq!(gap(1414, &mut centered, 325, 12), Some(221));
-        assert_eq!(gap(1414, &mut centered, 400, 12), None);
+        let mut spans = [(8, 198), (570, 736), (736, 1341)];
+        assert_eq!(region(&mut spans, 570, 1341, 1414, true), (198, 570));
+        assert_eq!(region(&mut spans, 570, 1341, 1414, false), (1341, 1414));
         assert_eq!(
-            gap(1400, &mut [(0, 600), (500, 880), (1200, 1300)], 260, 10),
-            Some(910)
+            region(&mut [(0, 800), (1200, 1370)], 0, 800, 1400, false),
+            (800, 1200)
         );
-        assert_eq!(gap(1400, &mut [(0, 1100), (1200, 1400)], 260, 10), None);
-        assert_eq!(gap(1400, &mut [(210, 900)], 260, 10), Some(1020));
+        let mut c = Config::default();
+        assert_eq!(fit(198, 570, 120, c), Some((208, 352)));
+        c.width = 420;
+        assert_eq!(fit(198, 570, 120, c), Some((208, 352)));
+        assert_eq!(fit(1341, 1414, 120, c), None);
+        c.width = 160;
+        assert_eq!(fit(198, 570, 120, c), Some((284, 200)));
+        c.panel = Align::Right;
+        assert_eq!(fit(198, 570, 120, c), Some((360, 200)));
     }
     #[test]
     #[ignore = "需要交互式 Windows 11 桌面"]
     fn inspect_live_taskbar() {
         Probe::run(|p| {
             for width in [180, 260, 320, 420] {
-                let result = p.measure(width).unwrap();
+                let result = p
+                    .measure(
+                        Config {
+                            width,
+                            ..Config::default()
+                        },
+                        &mut Environment::default(),
+                    )
+                    .unwrap();
                 std::println!("{width} DIP: {result:?}");
             }
         })

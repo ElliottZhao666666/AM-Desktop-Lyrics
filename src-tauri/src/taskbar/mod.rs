@@ -3,13 +3,13 @@ mod probe;
 mod tests;
 
 use crate::{settings_store, window_stack, WindowLockState, EXIT_REQUESTED};
-use probe::{Placement, Probe, Slot};
+use probe::{Environment, Placement, Probe, Slot};
 use std::sync::{
-    atomic::{AtomicBool, AtomicI32, Ordering::SeqCst},
-    Mutex, Once,
+    atomic::{AtomicBool, AtomicU64, Ordering::SeqCst},
+    Mutex,
 };
 use std::time::Duration;
-use tauri::menu::{CheckMenuItem, Submenu};
+use tauri::menu::CheckMenuItem;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, Wry,
@@ -20,116 +20,190 @@ static HIDDEN: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static RECHECK: AtomicBool = AtomicBool::new(false);
 static POPUP: AtomicBool = AtomicBool::new(false);
-static WIDTH: AtomicI32 = AtomicI32::new(260);
 static LAST: Mutex<Placement> = Mutex::new(Placement::Desktop);
-static WORKER: Once = Once::new();
+static CONFIG: std::sync::LazyLock<Mutex<Config>> =
+    std::sync::LazyLock::new(|| Mutex::new(Config::default()));
+static ENV: Mutex<Environment> = Mutex::new(Environment {
+    supported: false,
+    centered: false,
+    horizontal: false,
+});
+// 指针跨越两个独立窗口时，用更新的进入事件取消旧窗口的延迟收起。
+static HOVER: AtomicU64 = AtomicU64::new(0);
+static CONTROLS_READY: AtomicBool = AtomicBool::new(false);
 
-pub struct Menu {
-    pub toggle: CheckMenuItem<Wry>,
-    pub widths: Submenu<Wry>,
-    choices: Vec<(i32, CheckMenuItem<Wry>)>,
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Side {
+    #[default]
+    Left,
+    Right,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Align {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Ink {
+    #[default]
+    System,
+    Dark,
+    Light,
 }
 
-impl Menu {
-    pub fn new(app: &AppHandle) -> tauri::Result<Self> {
-        let widths = Submenu::new(app, "任务栏歌词宽度", true)?;
-        let saved = settings_store::read()
-            .ok()
-            .and_then(|v| v["taskbarWidth"].as_i64());
-        let mut choices = Vec::new();
-        for width in [160, 200, 230, 260, 300, 360, 420] {
-            if saved == Some(width as i64) {
-                WIDTH.store(width, SeqCst);
-            }
-            let item = CheckMenuItem::with_id(
-                app,
-                format!("bar-width-{width}"),
-                format!("{width} px"),
-                true,
-                false,
-                None::<&str>,
-            )?;
-            widths.append(&item)?;
-            choices.push((width, item));
-        }
-        let toggle = CheckMenuItem::with_id(
-            app,
-            "taskbar-demo",
-            "任务栏歌词（实验）",
-            true,
-            false,
-            None::<&str>,
-        )?;
-        let menu = Self {
-            toggle,
-            widths,
-            choices,
-        };
-        menu.refresh();
-        Ok(menu)
-    }
-    fn refresh(&self) {
-        for (width, item) in &self.choices {
-            let _ = item.set_checked(*width == WIDTH.load(SeqCst));
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Config {
+    enabled: bool,
+    side: Side,
+    width: i32,
+    style: Ink,
+    panel: Align,
+    block: Align,
+    lines: Align,
+    double_line: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            side: Side::Left,
+            width: 0,
+            style: Ink::System,
+            panel: Align::Center,
+            block: Align::Center,
+            lines: Align::Center,
+            double_line: true,
         }
     }
-    pub fn handle(&self, app: &AppHandle, id: &str) {
-        if let Some((width, _)) = self
-            .choices
-            .iter()
-            .find(|(_, item)| item.id().as_ref() == id)
-        {
-            WIDTH.store(*width, SeqCst);
-            self.refresh();
-            if let Err(e) = settings_store::update(|v| {
-                v.insert("taskbarWidth".into(), (*width).into());
-            }) {
-                eprintln!("[任务栏] 保存宽度失败: {e}");
-            }
-            return;
-        }
-        if id != "taskbar-demo" {
-            return;
-        }
-        let enabled = self.toggle.is_checked().unwrap_or(false);
-        ENABLED.store(enabled, SeqCst);
-        POPUP.store(false, SeqCst);
-        if !enabled {
-            let ui = app.clone();
-            let _ = app.run_on_main_thread(move || {
-                if ENABLED.load(SeqCst) {
-                    return;
-                }
-                if let Some(w) = ui.get_webview_window("taskbar") {
-                    let _ = w.hide();
-                }
-                if !HIDDEN.load(SeqCst) {
-                    restore(&ui);
-                }
-            });
-            return;
-        }
-        HIDDEN.store(false, SeqCst);
+}
+pub struct Menu(pub CheckMenuItem<Wry>);
+pub fn initialize(app: &AppHandle) -> tauri::Result<CheckMenuItem<Wry>> {
+    let mut config = settings_store::read()
+        .ok()
+        .and_then(|v| serde_json::from_value::<Config>(v["taskbar"].clone()).ok())
+        .unwrap_or_default();
+    if !valid_width(config.width) {
+        config.width = 0;
+    }
+    *CONFIG.lock().unwrap() = config;
+    ENABLED.store(config.enabled, SeqCst);
+    let toggle = CheckMenuItem::with_id(
+        app,
+        "taskbar",
+        "任务栏歌词",
+        false,
+        config.enabled,
+        None::<&str>,
+    )?;
+    app.manage(Menu(toggle.clone()));
+    Ok(toggle)
+}
+pub fn start(app: &AppHandle) {
+    let handle = app.clone();
+    std::thread::spawn(move || monitor(handle));
+}
+fn valid_width(w: i32) -> bool {
+    matches!(w, 0 | 160 | 200 | 230 | 260 | 300 | 360 | 420)
+}
+#[tauri::command]
+pub fn taskbar_status() -> (Config, Environment) {
+    let c = *CONFIG.lock().unwrap();
+    let env = *ENV.lock().unwrap();
+    (c, env)
+}
+
+#[tauri::command]
+pub async fn save_taskbar(app: AppHandle, config: Config) -> Result<(), String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let ui = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = tx.send(apply(&ui, config));
+    })
+    .map_err(|e| e.to_string())?;
+    rx.await.map_err(|e| e.to_string())?
+}
+pub fn toggle(app: &AppHandle) -> Result<(), String> {
+    let mut c = *CONFIG.lock().unwrap();
+    c.enabled = !c.enabled;
+    let result = apply(app, c);
+    if result.is_err() {
+        let _ = app.state::<Menu>().0.set_checked(!c.enabled);
+    }
+    result
+}
+fn apply(app: &AppHandle, c: Config) -> Result<(), String> {
+    let env = *ENV.lock().unwrap();
+    if c.enabled && !(env.supported && env.horizontal) {
+        return Err("需要新版 Windows 11 的顶部或底部任务栏".into());
+    }
+    if !valid_width(c.width) {
+        return Err("任务栏宽度无效".into());
+    }
+    let value = serde_json::to_value(c).map_err(|e| e.to_string())?;
+    settings_store::update(|v| {
+        v.insert("taskbar".into(), value);
+        v.remove("taskbarWidth");
+    })?;
+    *CONFIG.lock().unwrap() = c;
+    let previous = ENABLED.swap(c.enabled, SeqCst);
+    let _ = app.state::<Menu>().0.set_checked(c.enabled);
+    let _ = app.emit("taskbar-config", c);
+    if c.enabled {
         RECHECK.store(true, SeqCst);
-        WORKER.call_once(|| {
-            let app = app.clone();
-            std::thread::spawn(move || monitor(app));
-        });
+    } else if previous {
+        dismiss(app);
+        if let Some(w) = app.get_webview_window("taskbar") {
+            let _ = w.hide();
+        }
+        if !HIDDEN.load(SeqCst) {
+            restore(app);
+        }
     }
+    Ok(())
 }
-
 // UIA 调用留在后台，窗口操作回主线程。每次重新查找 Shell_TrayWnd，兼容 Explorer 重启。
 fn monitor(app: AppHandle) {
     while !EXIT_REQUESTED.load(SeqCst) {
-        if !ENABLED.load(SeqCst) {
-            std::thread::sleep(Duration::from_millis(400));
-            continue;
-        }
         let result = Probe::run(|probe| {
-            while ENABLED.load(SeqCst) && !EXIT_REQUESTED.load(SeqCst) {
-                let place = probe
-                    .measure(WIDTH.load(SeqCst))
-                    .unwrap_or(Placement::Desktop);
+            while !EXIT_REQUESTED.load(SeqCst) {
+                let c = *CONFIG.lock().unwrap();
+                let mut env = Environment::default();
+                let place = probe.measure(c, &mut env).unwrap_or(Placement::Desktop);
+                if c != *CONFIG.lock().unwrap() {
+                    continue;
+                }
+                if env != *ENV.lock().unwrap() {
+                    *ENV.lock().unwrap() = env;
+                    let _ = app
+                        .state::<Menu>()
+                        .0
+                        .set_enabled(env.supported && env.horizontal);
+                    let _ = app.emit_to("settings", "taskbar-environment", env);
+                }
+                if !c.enabled {
+                    // 未启用时降低检测频率，打开设置后及时重新检查。
+                    for _ in 0..30 {
+                        std::thread::sleep(Duration::from_millis(250));
+                        if ENABLED.load(SeqCst) || EXIT_REQUESTED.load(SeqCst) {
+                            break;
+                        }
+                        if app
+                            .get_webview_window("settings")
+                            .is_some_and(|w| w.is_visible().unwrap_or(false))
+                        {
+                            std::thread::sleep(Duration::from_millis(750));
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 let changed = {
                     let mut last = LAST.lock().unwrap();
                     let changed = *last != place;
@@ -161,16 +235,15 @@ fn monitor(app: AppHandle) {
 }
 
 pub fn set_visible(app: &AppHandle, visible: Option<bool>) -> bool {
-    if !ENABLED.load(SeqCst) {
-        return false;
-    }
     match visible {
         Some(show) => HIDDEN.store(!show, SeqCst),
         None => {
             HIDDEN.fetch_xor(true, SeqCst);
         }
     }
-    POPUP.store(false, SeqCst);
+    if !ENABLED.load(SeqCst) {
+        return false;
+    }
     refresh(app);
     true
 }
@@ -203,6 +276,7 @@ fn restore(app: &AppHandle) {
 }
 
 fn render(app: &AppHandle) -> Result<(), String> {
+    dismiss(app);
     let place = if HIDDEN.load(SeqCst) {
         Placement::Hidden
     } else {
@@ -214,11 +288,10 @@ fn render(app: &AppHandle) -> Result<(), String> {
         main.hide().map_err(|e| e.to_string())
     };
     let Placement::Dock(slot) = place else {
-        POPUP.store(false, SeqCst);
         if let Some(w) = app.get_webview_window("taskbar") {
             let _ = w.hide();
         }
-        if place == Placement::Desktop {
+        if !HIDDEN.load(SeqCst) {
             restore(app);
         } else {
             hide_main()?;
@@ -241,36 +314,30 @@ fn render(app: &AppHandle) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
         let ui = app.clone();
         w.on_window_event(move |event| match event {
-            tauri::WindowEvent::Focused(false) if POPUP.swap(false, SeqCst) => refresh(&ui),
             tauri::WindowEvent::CloseRequested { api, .. } if !EXIT_REQUESTED.load(SeqCst) => {
                 api.prevent_close();
                 set_visible(&ui, Some(false));
             }
             _ => {}
         });
+        restore(app);
         return Ok(());
     };
     if !READY.load(SeqCst) {
+        restore(app);
         return Ok(());
     }
     let locked = app.state::<WindowLockState>().locked.load(SeqCst);
-    if locked {
-        POPUP.store(false, SeqCst);
-    }
-    let popup = POPUP.load(SeqCst);
-    let (x, y, width, height) = geometry(slot, popup);
+    let (x, y, width, height) = geometry(slot, false);
     w.set_size(PhysicalSize::new(width as u32, height as u32))
         .map_err(|e| e.to_string())?;
     w.set_position(PhysicalPosition::new(x, y))
         .map_err(|e| e.to_string())?;
-    w.emit_to("taskbar", "taskbar-layout", (popup, slot.light))
+    w.emit_to("taskbar", "taskbar-layout", slot.light)
         .map_err(|e| e.to_string())?;
     window_stack::set_cursor_passthrough(&w, locked)?;
-    window_stack::show_without_activation(&w)?;
-    if popup {
-        let _ = w.set_focus();
-    }
-    hide_main()
+    hide_main()?;
+    window_stack::show_without_activation(&w)
 }
 
 fn geometry(s: Slot, popup: bool) -> (i32, i32, i32, i32) {
@@ -279,22 +346,110 @@ fn geometry(s: Slot, popup: bool) -> (i32, i32, i32, i32) {
     }
     let width = (640 * s.dpi / 96).min(s.screen);
     let height = 44 * s.dpi / 96;
-    let gap = 6 * s.dpi / 96;
     let x = (s.x + (s.width - width) / 2).clamp(0, s.screen - width);
-    let y = if s.y >= height + gap {
-        s.y - height - gap
+    let y = if s.y >= height {
+        s.y - height
     } else {
-        s.y + s.height + gap
+        s.y + s.height
     };
     (x, y, width, height)
 }
 
-#[tauri::command]
-pub fn taskbar_view(window: WebviewWindow, popup: bool) {
-    if window.label() != "taskbar" {
-        return;
+fn dismiss(app: &AppHandle) {
+    POPUP.store(false, SeqCst);
+    if let Some(w) = app.get_webview_window("taskbar-controls") {
+        let _ = w.hide();
     }
-    READY.store(true, SeqCst);
-    POPUP.store(popup, SeqCst);
-    refresh(window.app_handle());
+}
+fn controls(app: &AppHandle) -> Result<(), String> {
+    if !POPUP.load(SeqCst)
+        || !ENABLED.load(SeqCst)
+        || HIDDEN.load(SeqCst)
+        || app.state::<WindowLockState>().locked.load(SeqCst)
+    {
+        return Ok(());
+    }
+    let Placement::Dock(slot) = *LAST.lock().unwrap() else {
+        return Ok(());
+    };
+    let Some(w) = app.get_webview_window("taskbar-controls") else {
+        let window = WebviewWindowBuilder::new(
+            app,
+            "taskbar-controls",
+            WebviewUrl::App("index.html".into()),
+        )
+        .title("AMDL 播放控制")
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .visible(false)
+        .focused(false)
+        .inner_size(640., 44.)
+        .build()
+        .map_err(|e| e.to_string())?;
+        let ui = app.clone();
+        window.on_window_event(move |e| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = e {
+                if !EXIT_REQUESTED.load(SeqCst) {
+                    api.prevent_close();
+                    dismiss(&ui);
+                }
+            }
+        });
+        return Ok(());
+    };
+    if !CONTROLS_READY.load(SeqCst) {
+        return Ok(());
+    }
+    let (x, y, width, height) = geometry(slot, true);
+    w.set_size(PhysicalSize::new(width as u32, height as u32))
+        .map_err(|e| e.to_string())?;
+    w.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+    window_stack::show_without_activation(&w)
+}
+
+#[tauri::command]
+pub async fn taskbar_view(window: WebviewWindow, action: String) -> Result<(), String> {
+    let is_controls = window.label() == "taskbar-controls";
+    if window.label() != "taskbar" && !is_controls {
+        return Ok(());
+    }
+    let app = window.app_handle().clone();
+    let ui = app.clone();
+    let version = if action == "ready" {
+        0
+    } else {
+        HOVER.fetch_add(1, SeqCst) + 1
+    };
+    if action == "leave" {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+    app.run_on_main_thread(move || {
+        match action.as_str() {
+            "ready" if !is_controls => {
+                READY.store(true, SeqCst);
+                refresh(&ui);
+                return;
+            }
+            "ready" => {
+                CONTROLS_READY.store(true, SeqCst);
+            }
+            "leave" if version != HOVER.load(SeqCst) => return,
+            "enter" => {
+                POPUP.store(true, SeqCst);
+            }
+            _ => {
+                dismiss(&ui);
+                return;
+            }
+        }
+        if let Err(e) = controls(&ui) {
+            eprintln!("[任务栏] 控制条打开失败: {e}");
+        }
+    })
+    .map_err(|e| e.to_string())
 }

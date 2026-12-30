@@ -297,7 +297,7 @@ fn set_runtime_lyrics_auxiliary(
     window: tauri::WebviewWindow,
     mode: domain::LyricsAuxiliaryPreference,
 ) -> Result<(), String> {
-    if !matches!(window.label(), "main" | "taskbar") {
+    if !matches!(window.label(), "main" | "taskbar" | "taskbar-controls") {
         return Err("只能从歌词面板切换翻译或注音".into());
     }
     *LYRICS_AUXILIARY_OVERRIDE
@@ -1051,16 +1051,14 @@ pub fn run() {
             )?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 AMDL", true, None::<&str>)?;
             #[cfg(windows)]
-            let taskbar_menu = taskbar::Menu::new(app.handle())?;
+            let taskbar_menu = taskbar::initialize(app.handle())?;
             let menu = Menu::with_items(
                 app,
                 &[
                     &lock_item,
                     &topmost_item,
                     #[cfg(windows)]
-                    &taskbar_menu.toggle,
-                    #[cfg(windows)]
-                    &taskbar_menu.widths,
+                    &taskbar_menu,
                     &center_position_item,
                     &reset_position_item,
                     &show_main_interface_item,
@@ -1093,8 +1091,10 @@ pub fn run() {
             let menu_lock_item = lock_item.clone();
             app.on_menu_event(move |_app, event| match event.id().as_ref() {
                 #[cfg(windows)]
-                id if id == "taskbar-demo" || id.starts_with("bar-width-") => {
-                    taskbar_menu.handle(&menu_app, id)
+                "taskbar" => {
+                    if let Err(e) = taskbar::toggle(&menu_app) {
+                        eprintln!("[任务栏] {e}");
+                    }
                 }
                 "lock" => {
                     let checked = menu_lock_item.is_checked().unwrap_or(false);
@@ -1226,11 +1226,17 @@ pub fn run() {
             }
             window_stack::initialize(app.handle())?;
             shortcuts::initialize(app.handle());
+            #[cfg(windows)]
+            taskbar::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             #[cfg(windows)]
             taskbar::taskbar_view,
+            #[cfg(windows)]
+            taskbar::taskbar_status,
+            #[cfg(windows)]
+            taskbar::save_taskbar,
             media::smtc::get_media_snapshot,
             media::smtc::play_pause,
             media::smtc::next_track,

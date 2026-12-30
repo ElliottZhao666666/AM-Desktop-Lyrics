@@ -16,6 +16,7 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 pub enum Action {
     ToggleVisibility,
     ToggleLock,
+    ToggleTaskbar,
     LyricsEarlier,
     LyricsLater,
     ToggleTranslation,
@@ -27,9 +28,10 @@ pub enum Action {
     NextTrack,
 }
 impl Action {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::ToggleVisibility,
         Self::ToggleLock,
+        Self::ToggleTaskbar,
         Self::LyricsEarlier,
         Self::LyricsLater,
         Self::ToggleTranslation,
@@ -44,6 +46,7 @@ impl Action {
         match self {
             Self::ToggleVisibility => "显示/隐藏歌词面板",
             Self::ToggleLock => "锁定/解锁面板",
+            Self::ToggleTaskbar => "切换任务栏歌词",
             Self::LyricsEarlier => "歌词提前 500ms",
             Self::LyricsLater => "歌词延后 500ms",
             Self::ToggleTranslation => "歌词翻译",
@@ -59,6 +62,7 @@ impl Action {
         match self {
             Self::ToggleVisibility => "Ctrl+Alt+L",
             Self::ToggleLock => "Ctrl+Alt+K",
+            Self::ToggleTaskbar => "Ctrl+Alt+T",
             _ => "",
         }
     }
@@ -317,6 +321,15 @@ fn notify(app: &AppHandle) {
             .map(|key| format!("锁定窗口\t{}", display_shortcut(key)))
             .unwrap_or_else(|| "锁定窗口".into());
         let _ = lock.menu_item.set_text(text);
+    }
+    #[cfg(windows)]
+    if let Some(bar) = app.try_state::<crate::taskbar::Menu>() {
+        let label = status
+            .active
+            .get(&Action::ToggleTaskbar)
+            .map(|key| format!("任务栏歌词\t{}", display_shortcut(key)))
+            .unwrap_or_else(|| "任务栏歌词".into());
+        let _ = bar.0.set_text(label);
     }
     let _ = app.emit("shortcuts-changed", &status);
 }
@@ -637,6 +650,8 @@ pub async fn execute_action(app: AppHandle, action: Action) -> Result<(), String
                 }
                 let _ = tx.send(match action {
                     Action::ToggleVisibility => crate::toggle_lyrics_visibility(&ui),
+                    #[cfg(windows)]
+                    Action::ToggleTaskbar => crate::taskbar::toggle(&ui),
                     Action::ToggleLock => {
                         let s = ui.state::<crate::WindowLockState>();
                         crate::apply_window_lock(&ui, &s, !s.locked.load(Ordering::SeqCst))
@@ -712,21 +727,23 @@ mod tests {
         legacy.bindings.retain(|binding| {
             !matches!(
                 binding.action,
-                Action::ToggleTranslation | Action::TogglePronunciation
+                Action::ToggleTaskbar | Action::ToggleTranslation | Action::TogglePronunciation
             )
         });
         let normalized = normalize(legacy).unwrap();
-        assert_eq!(normalized.bindings.len(), 11);
-        assert_eq!(normalized.bindings[4].action, Action::ToggleTranslation);
-        assert_eq!(normalized.bindings[5].action, Action::TogglePronunciation);
-        assert_eq!(normalized.bindings[6].action, Action::OpenSettings);
-        for binding in &normalized.bindings[4..6] {
+        assert_eq!(normalized.bindings.len(), 12);
+        assert!(!normalized.bindings[2].enabled);
+        assert_eq!(normalized.bindings[2].shortcut, "Ctrl+Alt+T");
+        assert_eq!(normalized.bindings[5].action, Action::ToggleTranslation);
+        assert_eq!(normalized.bindings[6].action, Action::TogglePronunciation);
+        assert_eq!(normalized.bindings[7].action, Action::OpenSettings);
+        for binding in &normalized.bindings[5..7] {
             assert!(!binding.enabled);
             assert!(binding.shortcut.is_empty());
         }
         let serialized = serde_json::to_value(&normalized).unwrap();
-        assert_eq!(serialized["bindings"][4]["action"], "toggleTranslation");
-        assert_eq!(serialized["bindings"][5]["action"], "togglePronunciation");
+        assert_eq!(serialized["bindings"][5]["action"], "toggleTranslation");
+        assert_eq!(serialized["bindings"][6]["action"], "togglePronunciation");
     }
     #[test]
     fn duplicate_aliases_and_missing_or_reserved_keys_are_rejected() {

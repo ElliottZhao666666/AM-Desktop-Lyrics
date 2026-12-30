@@ -7,9 +7,9 @@
     :class="{ 'is-interactive': !isTaskbar && isHovering && !controlsLocked,
       'taskbar-lyrics': isTaskbar && !taskbarPopup, 'taskbar-light': taskbarLight,
       'taskbar-popup': taskbarPopup }"
-    @click="openTaskbarControls"
-    @mouseenter="isHovering = true"
-    @mouseleave="isHovering = false"
+    :data-block="isTaskbar ? bar.block : undefined" :data-lines="isTaskbar ? bar.lines : undefined"
+    @mouseenter="hover(true)"
+    @mouseleave="hover(false)"
     @contextmenu.prevent
   >
     <template v-if="!isTaskbar && isHovering && !controlsLocked">
@@ -37,7 +37,7 @@
       @toggleLock="setWindowLocked(true)"
       @close="onHide"
     />
-    <LyricsBoard v-show="!taskbarPopup"
+    <LyricsBoard v-if="!taskbarPopup"
       :title="mediaTitle"
       :artist="mediaArtist"
       :is-playing="isPlaying"
@@ -46,7 +46,7 @@
       :lyrics="currentLyrics"
       :lyrics-state="lyricsState"
       :auto-wrap="!isTaskbar && lyricsAutoWrap"
-      :double-line="isTaskbar || lyricsDoubleLine"
+      :double-line="isTaskbar ? bar.doubleLine : lyricsDoubleLine"
       :compact="isTaskbar"
       :auxiliary-mode="auxiliaryMode"
     />
@@ -83,17 +83,20 @@ import { auxiliaryAvailability, preferredAuxiliaryMode } from './localization';
 
 const currentWindowLabel = getCurrentWindow().label;
 const isSettingsWindow = currentWindowLabel === 'settings';
-const isTaskbar = currentWindowLabel === 'taskbar';
-const taskbarPopup = ref(false);
-const taskbarLight = ref(false);
-function openTaskbarControls() {
-  if (isTaskbar && !taskbarPopup.value && !controlsLocked.value) {
-    void invoke('taskbar_view', { popup: true });
-  }
+import { defaultTaskbar, type TaskbarConfig } from './taskbar';
+const taskbarPopup = currentWindowLabel === 'taskbar-controls';
+const isTaskbar = currentWindowLabel === 'taskbar' || taskbarPopup;
+const bar = ref(defaultTaskbar());
+const systemLight = ref(false);
+const taskbarLight = computed(() => bar.value.style === 'system' ? systemLight.value : bar.value.style === 'dark');
+function hover(entered: boolean) {
+  isHovering.value = entered;
+  if (isTaskbar && !controlsLocked.value) void invoke('taskbar_view', { action: entered ? 'enter' : 'leave' });
 }
 function onTaskbarKey(event: KeyboardEvent) {
-  if (event.key === 'Escape' && taskbarPopup.value) void invoke('taskbar_view', { popup: false });
+  if (event.key === 'Escape' && isTaskbar) void invoke('taskbar_view', { action: 'close' });
 }
+let unlistenBarConfig: UnlistenFn | null = null;
 const isUnlockWindow = currentWindowLabel === 'unlock';
 const isLyricsEditorWindow = currentWindowLabel.startsWith('lyrics-editor');
 
@@ -286,9 +289,10 @@ onMounted(async () => {
   if (isSettingsWindow || isUnlockWindow || isLyricsEditorWindow) return;
   if (isTaskbar) {
     window.addEventListener('keydown', onTaskbarKey);
-    unlistenTaskbar = await listen<[boolean, boolean]>('taskbar-layout', ({ payload }) => {
-      [taskbarPopup.value, taskbarLight.value] = payload;
-    });
+    unlistenTaskbar = await listen<boolean>('taskbar-layout', event => { systemLight.value = event.payload; });
+    unlistenBarConfig = await listen<TaskbarConfig>('taskbar-config', event => { bar.value = event.payload; });
+    const status = await invoke<[TaskbarConfig, unknown]>('taskbar_status');
+    if (status) bar.value = status[0];
   }
   unlistenAuxiliaryChanged = await listen<LyricsAuxiliaryMode>('lyrics-auxiliary-changed', ({ payload }) => {
     auxiliaryEdited = true;
@@ -357,7 +361,7 @@ onMounted(async () => {
   }
 
   animationFrameId = requestAnimationFrame(updateInterpolatedPosition);
-  if (isTaskbar) await invoke('taskbar_view', { popup: false });
+  if (isTaskbar) await invoke('taskbar_view', { action: 'ready' });
 });
 
 onUnmounted(() => {
@@ -371,6 +375,7 @@ onUnmounted(() => {
   unlistenAuxiliaryToggle?.();
   unlistenAuxiliaryChanged?.();
   unlistenTaskbar?.();
+  unlistenBarConfig?.();
   if (isTaskbar) window.removeEventListener('keydown', onTaskbarKey);
   if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
 });
@@ -455,7 +460,6 @@ const onHide = async () => {
   --primary: #fff;
   --secondary: rgb(235 235 235 / 63%);
   background: rgb(128 128 128 / 1%);
-  cursor: pointer;
 }
 .taskbar-light { --primary: #1b1b1b; --secondary: rgb(45 45 45 / 62%); }
 .taskbar-lyrics:hover { background: rgb(128 128 128 / 12%); border-radius: 5px; }
@@ -464,7 +468,11 @@ const onHide = async () => {
   font: 400 min(13px, 35vh)/1.25 "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   text-align: center;
 }
-.taskbar-lyrics :deep(.amdl-lyrics-stack) { width: 100%; row-gap: 1px; opacity: 1; transform: none; }
+.taskbar-lyrics[data-block="left"] :deep(.amdl-lyrics) { align-items: flex-start; }
+.taskbar-lyrics[data-block="right"] :deep(.amdl-lyrics) { align-items: flex-end; }
+.taskbar-lyrics[data-lines="left"] :deep(.single-row .row-content) { margin-left: 0; }
+.taskbar-lyrics[data-lines="right"] :deep(.single-row .row-content) { margin-right: 0; }
+.taskbar-lyrics :deep(.amdl-lyrics-stack) { width: fit-content; max-width: 100%; transition: none; row-gap: 1px; opacity: 1; transform: none; }
 .taskbar-lyrics :deep(.amdl-lyrics-stack > .amdl-lyric-line) {
   white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
 }

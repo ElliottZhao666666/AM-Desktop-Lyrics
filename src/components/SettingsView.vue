@@ -83,6 +83,41 @@
         <component :is="'style'">{{ settings.themeCss }}</component>
       </div>
 
+      <fieldset v-else-if="activeSection === 'taskbar'" class="settings-list bar-settings" :disabled="!available || savingBar">
+        <div class="setting-row">
+          <div><strong>启用任务栏歌词</strong><p>{{ barHint }}</p></div>
+          <button class="switch" role="switch" aria-label="启用任务栏歌词" :aria-checked="bar.enabled" :class="{ on: bar.enabled }" @click="changeBar({ enabled: !bar.enabled })"><span /></button>
+        </div>
+        <div class="setting-row">
+          <div><strong>歌词位置</strong><p>任务图标居中时可选择左右两侧。图标靠左时，歌词固定在右侧。</p></div>
+          <select class="preference-select" aria-label="歌词位置" :disabled="!environment.centered" :value="environment.centered ? bar.side : 'right'" @change="changeBar({ side: ($event.target as HTMLSelectElement).value as TaskbarConfig['side'] })">
+            <option value="left">任务栏左侧</option><option value="right">任务栏右侧</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>歌词面板最大宽度</strong><p>自适应填满所选空位。空位不够时自动缩窄，低于 120 像素时暂用桌面歌词。</p></div>
+          <select class="preference-select" aria-label="歌词面板最大宽度" :value="bar.width" @change="changeBar({ width: Number(($event.target as HTMLSelectElement).value) })">
+            <option :value="0">自适应</option><option v-for="w in [160,200,230,260,300,360,420]" :key="w" :value="w">{{ w }} px</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>歌词样式</strong><p>根据任务栏底色选择文字颜色。跟随系统时使用 Windows 的系统主题。</p></div>
+          <select class="preference-select" aria-label="歌词样式" :value="bar.style" @change="changeBar({ style: ($event.target as HTMLSelectElement).value as TaskbarConfig['style'] })">
+            <option value="system">跟随系统主题</option><option value="dark">深色文字（浅色背景）</option><option value="light">浅色文字（深色背景）</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>使用双行歌词</strong><p>交替预览下一句。关闭后只显示当前句。长句只横向滚动，翻译或注音占第二行。</p></div>
+          <button class="switch" role="switch" aria-label="任务栏使用双行歌词" :aria-checked="bar.doubleLine" :class="{ on: bar.doubleLine }" @click="changeBar({ doubleLine: !bar.doubleLine })"><span /></button>
+        </div>
+        <div v-for="row in alignments" :key="row.key" class="setting-row">
+          <div><strong>{{ row.title }}</strong><p>{{ row.description }}</p></div>
+          <select class="preference-select" :aria-label="row.title" :value="bar[row.key]" :disabled="row.key === 'panel' && !bar.width" @change="changeBar({ [row.key]: ($event.target as HTMLSelectElement).value })">
+            <option value="left">靠左</option><option value="center">居中</option><option value="right">靠右</option>
+          </select>
+        </div>
+      </fieldset>
+
       <ShortcutManager v-else-if="activeSection === 'shortcuts'" />
 
       <div v-else-if="activeSection === 'logs'" class="logs-workspace">
@@ -209,7 +244,7 @@ import { ask } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
-import { Keyboard, Check, CloudDownload, Database, FileText, FolderOpen, Info, Palette, RefreshCw, Save, Search, Settings2, Globe, GitBranch } from '@lucide/vue';
+import { PanelBottom, Keyboard, Check, CloudDownload, Database, FileText, FolderOpen, Info, Palette, RefreshCw, Save, Search, Settings2, Globe, GitBranch } from '@lucide/vue';
 import type { AppConfig, AppSettings, DeveloperTokenExpiry, LyricsRefetchSource, MediaSnapshotPayload, MediaStatePayload, QqLyricsPreview, QqSongCandidate, RuntimeLyricsTimeOffset, ThemeFile, TrackIdentity } from '../types';
 import { buildThemeCss, cloneEditor, mergeThemeCss, restoreThemeEditor, DEFAULT_EDITOR, DEFAULT_THEME_CSS, PRESETS, type ThemeEditor } from '../theme';
 import TextStyleEditor from './TextStyleEditor.vue';
@@ -218,9 +253,38 @@ import LyricsRefreshButton from './LyricsRefreshButton.vue';
 import ShortcutManager from './ShortcutManager.vue';
 import appIcon from '../../app-icon.png';
 
+import { defaultTaskbar, type TaskbarConfig } from '../taskbar';
+const bar = ref(defaultTaskbar());
+const savingBar = ref(false);
+const environment = ref({ supported: false, horizontal: true, centered: true });
+const available = computed(() => environment.value.supported && environment.value.horizontal);
+const barHint = computed(() => !environment.value.supported
+  ? '仅支持 Windows 11 新版资源管理器的顶部或底部任务栏。当前未识别到兼容的任务栏。'
+  : !environment.value.horizontal ? '请先在 Windows 任务栏设置中将任务栏移至屏幕顶部或底部。'
+  : '仅支持 Windows 11 新版任务栏的顶部或底部。更改自动保存，悬停歌词可打开控制条。');
+const alignments = [
+  { key: 'panel', title: '面板在空位中的位置', description: '固定宽度小于任务栏空位时，选择将整个面板放在哪里。' },
+  { key: 'block', title: '整组歌词在面板中的位置', description: '以最长的一行为准，将歌词和翻译作为一个整体在面板内移动。' },
+  { key: 'lines', title: '多行文字对齐方式', description: '两行长度不同时，选择较短的一行与较长的一行如何对齐。' },
+] as const;
+async function changeBar(patch: Partial<TaskbarConfig>) {
+  savingBar.value = true;
+  try { await invoke('save_taskbar', { config: { ...bar.value, ...patch } }); }
+  catch (error) { message.value = String(error); }
+  finally { savingBar.value = false; }
+}
+const barEvents: UnlistenFn[] = [];
+onMounted(async () => {
+  barEvents.push(await listen<TaskbarConfig>('taskbar-config', e => { bar.value = e.payload; }));
+  barEvents.push(await listen<typeof environment.value>('taskbar-environment', e => { environment.value = e.payload; }));
+  const status = await invoke<[TaskbarConfig, typeof environment.value]>('taskbar_status').catch(() => null);
+  if (status) [bar.value, environment.value] = status;
+});
+onUnmounted(() => barEvents.forEach(stop => stop()));
+
 const appVersion = __APP_VERSION__;
 
-const sections = [{ id: 'general', label: '通用', icon: Settings2 }, { id: 'appearance', label: '外观', icon: Palette }, { id: 'lyricsMatch', label: '匹配歌词', icon: Search }, { id: 'lyricsSources', label: '歌词渠道', icon: CloudDownload }, { id: 'lyricsPool', label: '歌词池管理', icon: Database }, { id: 'shortcuts', label: '快捷键', icon: Keyboard }, { id: 'logs', label: '日志', icon: FileText }, { id: 'about', label: '关于', icon: Info }] as const;
+const sections = [{ id: 'general', label: '通用', icon: Settings2 }, { id: 'appearance', label: '外观', icon: Palette }, { id: 'taskbar', label: '任务栏歌词', icon: PanelBottom }, { id: 'lyricsMatch', label: '匹配歌词', icon: Search }, { id: 'lyricsSources', label: '歌词渠道', icon: CloudDownload }, { id: 'lyricsPool', label: '歌词池管理', icon: Database }, { id: 'shortcuts', label: '快捷键', icon: Keyboard }, { id: 'logs', label: '日志', icon: FileText }, { id: 'about', label: '关于', icon: Info }] as const;
 const activeSection = ref<typeof sections[number]['id']>('general');
 const settings = ref<AppSettings>({
   autoConvertTraditionalToSimplified: true,
@@ -638,6 +702,11 @@ async function checkForUpdates() {
 </script>
 
 <style scoped>
+.bar-settings { min-width: 0; margin: 0; border: 0; }
+.bar-settings:disabled .setting-row { opacity: .6; }
+.bar-settings select:disabled { opacity: .55; cursor: not-allowed; }
+.bar-settings .setting-row p { max-width: 540px; }
+
 .settings-shell { width: 100vw; height: 100vh; display: flex; overflow: hidden; color: #24242a; background: #f4f4f6; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
 .settings-sidebar { width: 176px; flex: 0 0 176px; padding: 28px 14px; box-sizing: border-box; background: #e9e9ed; border-right: 1px solid #d8d8dd; }.brand-mark { display: flex; align-items: center; gap: 9px; margin: 0 14px 30px; font-size: 18px; font-weight: 750; color: #d9428b; }.brand-mark img { width: 28px; height: 28px; border-radius: 7px; }.nav-item { width: 100%; height: 42px; display: flex; align-items: center; gap: 11px; border: 0; border-radius: 7px; padding: 0 13px; color: #55555e; background: transparent; font-size: 14px; cursor: pointer; }.nav-item:hover { background: #dedee4; }.nav-item.active { color: #bd2c76; background: #fff; box-shadow: 0 1px 3px #00000012; font-weight: 650; }
 .settings-content { min-width: 0; flex: 1; padding: 28px 34px 22px; box-sizing: border-box; display: flex; flex-direction: column; }.settings-header { padding-bottom: 18px; border-bottom: 1px solid #dedee3; }.eyebrow { margin: 0 0 5px; color: #c13a7c; font-size: 11px; font-weight: 700; }.settings-header h1 { margin: 0; font-size: 22px; }.settings-list { padding-top: 8px; }.setting-row { min-height: 76px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid #e1e1e5; }.setting-row strong { font-size: 14px; }.setting-row p { margin: 6px 0 0; color: #85858e; font-size: 12px; }.switch { width: 38px; height: 22px; padding: 2px; border: 0; border-radius: 12px; background: #c6c6cc; cursor: pointer; }.switch span { display: block; width: 18px; height: 18px; border-radius: 50%; background: white; transition: transform .18s; }.switch.on { background: #d53e8b; }.switch.on span { transform: translateX(16px); }
