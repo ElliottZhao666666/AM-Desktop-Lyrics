@@ -219,7 +219,7 @@
             <a href="https://www.ybjun.com" @click.prevent="openExternal('https://www.ybjun.com')">月半菌</a>
           </p>
           
-          <p class="about-license">© 2026 月半菌. All rights reserved.</p>
+          <p class="about-license">© 2026-2027 月半菌. All rights reserved.</p>
           <p class="about-license">本软件遵循 MIT 开源协议发布，详见 <a href="https://opensource.org/licenses/MIT" @click.prevent="openExternal('https://opensource.org/licenses/MIT')">LICENSE</a>。</p>
           <!-- 外部链接与操作区 -->
           <div class="about-links">

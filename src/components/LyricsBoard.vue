@@ -96,7 +96,8 @@ const displayLines = computed(() => {
   const index = activeLineIndex.value;
   if (index < 0) return [];
   // 短句间隙及尾奏保留上一句，逐字歌词的进度会自然停在全部高亮。
-  const held = alternate.value ? timeline.value[index].lastEndingIndex : index;
+  // 后进入的短和声可能先结束，所有布局均保留最后唱完的那句。
+  const held = timeline.value[index].lastEndingIndex;
   let entries = currentLines.value.length ? currentLines.value : [timeline.value[held]];
   // 任务栏固定两行高度，辅助行占用第二行。桌面模式仍允许三句同时演唱。
   if (props.compact) entries = entries.slice(alternate.value ? -2 : -1);
@@ -115,8 +116,7 @@ const displayMode = computed<'status' | 'intro' | 'interlude' | 'line'>(() => {
   if (currentLines.value.length) return 'line';
   const entry = timeline.value[activeLineIndex.value];
   const next = props.lyrics.lines[activeLineIndex.value + 1];
-  const gapStart = alternate.value ? entry.prefixEnd : entry.end;
-  if (next && next.begin_ms - gapStart >= INTERLUDE_GAP_MS) return 'interlude';
+  if (next && next.begin_ms - entry.prefixEnd >= INTERLUDE_GAP_MS) return 'interlude';
   return 'line';
 });
 
