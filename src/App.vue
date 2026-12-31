@@ -4,17 +4,21 @@
   <LyricsPoolEditor v-else-if="isLyricsEditorWindow" />
   <div v-else
     class="lyrics-window w-screen h-screen relative overflow-hidden"
-    :class="{ 'is-interactive': isHovering && !controlsLocked }"
-    @mouseenter="isHovering = true"
-    @mouseleave="isHovering = false"
+    :class="{ 'is-interactive': !isTaskbar && isHovering && !controlsLocked,
+      'taskbar-lyrics': isTaskbar && !taskbarPopup, 'taskbar-light': taskbarLight,
+      'taskbar-popup': taskbarPopup }"
+    :data-block="isTaskbar ? bar.block : undefined" :data-lines="isTaskbar ? bar.lines : undefined"
+    @mouseenter="hover(true)"
+    @mouseleave="hover(false)"
     @contextmenu.prevent
   >
-    <template v-if="isHovering && !controlsLocked">
+    <template v-if="!isTaskbar && isHovering && !controlsLocked">
       <div v-for="edge in resizeEdges" :key="edge.direction" class="resize-edge" :class="edge.className" @mousedown.stop.prevent="startResize(edge.direction)" />
     </template>
     <ControlBar
-      v-if="!controlsLocked"
-      :show="isHovering"
+      v-if="!controlsLocked && (!isTaskbar || taskbarPopup)"
+      :show="taskbarPopup || isHovering"
+      :compact="isTaskbar"
       :title="mediaTitle" 
       :artist="mediaArtist"
       :is-playing="isPlaying"
@@ -22,7 +26,7 @@
       :duration-ms="durationMs"
       :auxiliary-available="availableAuxiliary"
       :auxiliary-mode="auxiliaryMode"
-      :follow-pointer="followToolbarPointer"
+      :follow-pointer="!isTaskbar && followToolbarPointer"
       @prev="onPrev"
       @playPause="onPlayPause"
       @next="onNext"
@@ -33,7 +37,7 @@
       @toggleLock="setWindowLocked(true)"
       @close="onHide"
     />
-    <LyricsBoard 
+    <LyricsBoard v-if="!taskbarPopup"
       :title="mediaTitle"
       :artist="mediaArtist"
       :is-playing="isPlaying"
@@ -41,6 +45,9 @@
       :duration-ms="durationMs"
       :lyrics="currentLyrics"
       :lyrics-state="lyricsState"
+      :auto-wrap="!isTaskbar && lyricsAutoWrap"
+      :double-line="isTaskbar ? bar.doubleLine : lyricsDoubleLine"
+      :compact="isTaskbar"
       :auxiliary-mode="auxiliaryMode"
     />
   </div>
@@ -62,6 +69,7 @@ import LyricsPoolEditor from './components/LyricsPoolEditor.vue';
 import type {
   AppSettings,
   LyricsDocument,
+  LyricsLayout,
   LyricsAuxiliaryMode,
   LyricsLoadState,
   LyricsSnapshotPayload,
@@ -75,6 +83,20 @@ import { auxiliaryAvailability, preferredAuxiliaryMode } from './localization';
 
 const currentWindowLabel = getCurrentWindow().label;
 const isSettingsWindow = currentWindowLabel === 'settings';
+import { defaultTaskbar, type TaskbarConfig } from './taskbar';
+const taskbarPopup = currentWindowLabel === 'taskbar-controls';
+const isTaskbar = currentWindowLabel === 'taskbar' || taskbarPopup;
+const bar = ref(defaultTaskbar());
+const systemLight = ref(false);
+const taskbarLight = computed(() => bar.value.style === 'system' ? systemLight.value : bar.value.style === 'dark');
+function hover(entered: boolean) {
+  isHovering.value = entered;
+  if (isTaskbar && !controlsLocked.value) void invoke('taskbar_view', { action: entered ? 'enter' : 'leave' });
+}
+function onTaskbarKey(event: KeyboardEvent) {
+  if (event.key === 'Escape' && isTaskbar) void invoke('taskbar_view', { action: 'close' });
+}
+let unlistenBarConfig: UnlistenFn | null = null;
 const isUnlockWindow = currentWindowLabel === 'unlock';
 const isLyricsEditorWindow = currentWindowLabel.startsWith('lyrics-editor');
 
@@ -99,6 +121,8 @@ let lyricsTimeOffsetRevision = -1;
 const currentLyrics = ref<LyricsDocument | null>(null);
 const auxiliaryPreference = ref<LyricsAuxiliaryMode>('off');
 const followToolbarPointer = ref(true);
+const lyricsAutoWrap = ref(true);
+const lyricsDoubleLine = ref(false);
 const availableAuxiliary = computed(() => auxiliaryAvailability(currentLyrics.value));
 // null 使用通用设置，off 是用户本次运行明确选了关闭。
 const auxiliaryOverride = ref<LyricsAuxiliaryMode | null>(null);
@@ -119,8 +143,11 @@ let unlistenLyricsUpdate: UnlistenFn | null = null;
 let animationFrameId: number | null = null;
 let unlistenLockState: UnlistenFn | null = null;
 let unlistenSettings: UnlistenFn | null = null;
+let unlistenLayout: UnlistenFn | null = null;
 let unlistenLyricsTimeOffset: UnlistenFn | null = null;
 let unlistenAuxiliaryToggle: UnlistenFn | null = null;
+let unlistenAuxiliaryChanged: UnlistenFn | null = null;
+let unlistenTaskbar: UnlistenFn | null = null;
 const displayPositionMs = computed(() => {
   const adjusted = positionMs.value - lyricsTimeOffsetMs.value;
   return Math.max(0, durationMs.value > 0 ? Math.min(adjusted, durationMs.value) : adjusted);
@@ -177,8 +204,14 @@ function toggleAuxiliary(requested: Exclude<LyricsAuxiliaryMode, 'off'>) {
     .catch(error => console.error('保存本次运行的歌词辅助显示状态失败', error));
 }
 
+function applyLayout(settings: LyricsLayout) {
+  lyricsAutoWrap.value = settings.lyricsAutoWrap !== false;
+  lyricsDoubleLine.value = !lyricsAutoWrap.value && !!settings.lyricsDoubleLine;
+}
+
 function applySettings(settings: AppSettings) {
-  applyTheme(settings.themeCss);
+  applyLayout(settings);
+  if (!isTaskbar) applyTheme(settings.themeCss);
   const preference = settings.lyricsAuxiliaryPreference === 'translation' || settings.lyricsAuxiliaryPreference === 'pronunciation'
     ? settings.lyricsAuxiliaryPreference : 'off';
   auxiliaryPreference.value = preference;
@@ -254,6 +287,17 @@ function applyLyricsSnapshot(payload: LyricsSnapshotPayload) {
 onMounted(async () => {
   if (currentWindowLabel === 'main') void checkForStartupUpdate();
   if (isSettingsWindow || isUnlockWindow || isLyricsEditorWindow) return;
+  if (isTaskbar) {
+    window.addEventListener('keydown', onTaskbarKey);
+    unlistenTaskbar = await listen<boolean>('taskbar-layout', event => { systemLight.value = event.payload; });
+    unlistenBarConfig = await listen<TaskbarConfig>('taskbar-config', event => { bar.value = event.payload; });
+    const status = await invoke<[TaskbarConfig, unknown]>('taskbar_status');
+    if (status) bar.value = status[0];
+  }
+  unlistenAuxiliaryChanged = await listen<LyricsAuxiliaryMode>('lyrics-auxiliary-changed', ({ payload }) => {
+    auxiliaryEdited = true;
+    auxiliaryOverride.value = payload;
+  });
   unlistenAuxiliaryToggle = await listen<Exclude<LyricsAuxiliaryMode, 'off'>>('lyrics-auxiliary-toggle', event => {
     if (event.payload === 'translation' || event.payload === 'pronunciation') toggleAuxiliary(event.payload);
   });
@@ -272,6 +316,7 @@ onMounted(async () => {
     applyLyricsTimeOffset(event.payload);
   });
   let receivedSettingsEvent = false;
+  unlistenLayout = await listen<LyricsLayout>('lyrics-layout-preview', event => applyLayout(event.payload));
   unlistenSettings = await listen<AppSettings>('settings-changed', (event) => {
     receivedSettingsEvent = true;
     applySettings(event.payload);
@@ -316,6 +361,7 @@ onMounted(async () => {
   }
 
   animationFrameId = requestAnimationFrame(updateInterpolatedPosition);
+  if (isTaskbar) await invoke('taskbar_view', { action: 'ready' });
 });
 
 onUnmounted(() => {
@@ -324,8 +370,13 @@ onUnmounted(() => {
   unlistenLyricsUpdate?.();
   unlistenLockState?.();
   unlistenSettings?.();
+  unlistenLayout?.();
   unlistenLyricsTimeOffset?.();
   unlistenAuxiliaryToggle?.();
+  unlistenAuxiliaryChanged?.();
+  unlistenTaskbar?.();
+  unlistenBarConfig?.();
+  if (isTaskbar) window.removeEventListener('keydown', onTaskbarKey);
   if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
 });
 
@@ -403,6 +454,40 @@ const onHide = async () => {
 .lyrics-window.is-interactive {
   background: rgb(0 0 0 / 10%);
 }
+
+/* 任务栏独立于桌面主题。微量底色使透明 WebView 的字间区域也可点击。 */
+.taskbar-lyrics {
+  --primary: #fff;
+  --secondary: rgb(235 235 235 / 63%);
+  background: rgb(128 128 128 / 1%);
+}
+.taskbar-light { --primary: #1b1b1b; --secondary: rgb(45 45 45 / 62%); }
+.taskbar-lyrics:hover { background: rgb(128 128 128 / 12%); border-radius: 5px; }
+.taskbar-lyrics :deep(.amdl-lyrics) {
+  padding: 0 5px;
+  font: 400 min(13px, 35vh)/1.25 "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+  text-align: center;
+}
+.taskbar-lyrics[data-block="left"] :deep(.amdl-lyrics) { align-items: flex-start; }
+.taskbar-lyrics[data-block="right"] :deep(.amdl-lyrics) { align-items: flex-end; }
+.taskbar-lyrics[data-lines="left"] :deep(.single-row .row-content) { margin-left: 0; }
+.taskbar-lyrics[data-lines="right"] :deep(.single-row .row-content) { margin-right: 0; }
+.taskbar-lyrics :deep(.amdl-lyrics-stack) { width: fit-content; max-width: 100%; transition: none; row-gap: 1px; opacity: 1; transform: none; }
+/* 按窗口实际逻辑高度适配小任务栏，同步覆盖不同 DPI 的显示器。 */
+@media (max-height: 42px) {
+  .taskbar-lyrics :deep(.amdl-lyrics-stack) { row-gap: 0; }
+  .taskbar-lyrics :deep(.amdl-lyrics) { line-height: 1.16; }
+}
+.taskbar-lyrics :deep(.amdl-lyrics-stack > .amdl-lyric-line) {
+  white-space: nowrap; text-overflow: ellipsis; overflow: hidden;
+}
+.taskbar-lyrics :deep(.amdl-lyric-line) { color: var(--secondary); }
+.taskbar-lyrics :deep(.amdl-lyric-line.is-active) { color: var(--primary); font-weight: 700; }
+/* 两层字形必须等宽，尚未唱到的字与已唱部分共用粗体轮廓。 */
+.taskbar-lyrics :deep(.amdl-karaoke-glyphs) { font-weight: 700; }
+.taskbar-lyrics :deep(.taskbar-preview .amdl-karaoke-glyphs) { font-weight: 400; }
+.taskbar-popup { background: #212126; border-radius: 7px; }
+.taskbar-popup :deep(.amdl-progress-fill) { background: #f66d9d; }
 
 .resize-edge {
   position: absolute;

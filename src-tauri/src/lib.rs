@@ -21,6 +21,8 @@ pub mod media;
 pub mod playback;
 pub mod settings_store;
 mod shortcuts;
+#[cfg(windows)]
+mod taskbar;
 mod window_geometry;
 mod window_stack;
 
@@ -98,6 +100,10 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub lyrics_window_always_on_top: bool,
     #[serde(default = "default_true")]
+    pub lyrics_auto_wrap: bool,
+    #[serde(default)]
+    pub lyrics_double_line: bool,
+    #[serde(default = "default_true")]
     pub follow_toolbar_pointer: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lyrics_window_bounds: Option<LyricsWindowBounds>,
@@ -132,6 +138,8 @@ impl Default for AppSettings {
             lyrics_time_offset_ms: 0,
             remember_lyrics_window_bounds: false,
             lyrics_window_always_on_top: true,
+            lyrics_auto_wrap: true,
+            lyrics_double_line: false,
             follow_toolbar_pointer: true,
             lyrics_window_bounds: None,
         }
@@ -140,10 +148,14 @@ impl Default for AppSettings {
 
 fn read_settings_unlocked() -> Result<AppSettings, String> {
     serde_json::from_value(settings_store::read()?)
+        .map(normalize_settings)
         .map_err(|error| format!("设置解析失败: {error}"))
 }
 
 fn normalize_settings(mut settings: AppSettings) -> AppSettings {
+    if settings.lyrics_auto_wrap {
+        settings.lyrics_double_line = false;
+    }
     settings.local_cache_limit = settings.local_cache_limit.clamp(1, 50);
     settings.lyrics_max_retries = settings.lyrics_max_retries.min(5);
     if settings.theme_name.trim().is_empty() {
@@ -285,13 +297,15 @@ fn set_runtime_lyrics_auxiliary(
     window: tauri::WebviewWindow,
     mode: domain::LyricsAuxiliaryPreference,
 ) -> Result<(), String> {
-    if window.label() != "main" {
+    if !matches!(window.label(), "main" | "taskbar" | "taskbar-controls") {
         return Err("只能从歌词面板切换翻译或注音".into());
     }
     *LYRICS_AUXILIARY_OVERRIDE
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = Some(mode);
-    Ok(())
+    window
+        .emit("lyrics-auxiliary-changed", mode)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -549,6 +563,8 @@ fn apply_window_lock(
     }
 
     state.locked.store(locked, Ordering::SeqCst);
+    #[cfg(windows)]
+    taskbar::refresh(app);
     state
         .menu_item
         .set_checked(locked)
@@ -599,6 +615,25 @@ mod window_preferences_tests {
         assert!(restored.remember_lyrics_window_bounds);
         assert_eq!(restored.lyrics_window_bounds.unwrap().x, -1200);
         assert_eq!(restored.lyrics_time_offset_ms, -1500);
+    }
+
+    #[test]
+    fn lyrics_layout_defaults_to_wrapping_and_only_alternates_without_wrapping() {
+        let legacy: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(legacy.lyrics_auto_wrap);
+        assert!(!legacy.lyrics_double_line);
+        for (wrap, double) in [(false, false), (false, true), (true, true)] {
+            let settings = normalize_settings(
+                serde_json::from_value(serde_json::json!({
+                    "lyricsAutoWrap": wrap,
+                    "lyricsDoubleLine": double,
+                }))
+                .unwrap(),
+            );
+            let saved = serde_json::to_value(settings).unwrap();
+            assert_eq!(saved["lyricsAutoWrap"], wrap);
+            assert_eq!(saved["lyricsDoubleLine"], !wrap && double);
+        }
     }
 
     #[test]
@@ -725,6 +760,10 @@ fn show_main_window(app: &AppHandle) {
 
 #[tauri::command]
 fn hide_lyrics(app: AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    if taskbar::set_visible(&app, Some(false)) {
+        return Ok(());
+    }
     window_stack::hide_unlock(&app)?;
     app.get_webview_window("main")
         .ok_or("找不到歌词面板")?
@@ -733,6 +772,10 @@ fn hide_lyrics(app: AppHandle) -> Result<(), String> {
 }
 
 fn toggle_lyrics_visibility(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    if taskbar::set_visible(app, None) {
+        return Ok(());
+    }
     let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
     if window.is_visible().map_err(|e| e.to_string())? {
         return hide_lyrics(app.clone());
@@ -741,6 +784,10 @@ fn toggle_lyrics_visibility(app: &AppHandle) -> Result<(), String> {
 }
 
 fn show_lyrics_window(app: &AppHandle, focus: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    if taskbar::set_visible(app, Some(true)) {
+        return Ok(());
+    }
     // 显示与窗口样式必须在同一 UI 任务内修改，避免框架可见状态与 HWND 脱节。
     let (tx, rx) = std::sync::mpsc::channel();
     let ui = app.clone();
@@ -831,6 +878,43 @@ fn current_window_bounds(window: &tauri::WebviewWindow) -> Option<LyricsWindowBo
         width: size.width,
         height: size.height,
     })
+}
+
+fn center_lyrics_window_horizontally(app: &AppHandle) -> Result<(), String> {
+    let window = app.get_webview_window("main").ok_or("找不到歌词面板")?;
+    let position = window.outer_position().map_err(|error| error.to_string())?;
+    let size = window.outer_size().map_err(|error| error.to_string())?;
+    let monitor = window
+        .current_monitor()
+        .map_err(|error| error.to_string())?
+        .ok_or("无法确定歌词面板所在显示器")?;
+    let monitor_position = monitor.position();
+    let monitor_size = monitor.size();
+    let centered = window_geometry::center_horizontally(
+        LyricsWindowBounds {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        },
+        LyricsWindowBounds {
+            x: monitor_position.x,
+            y: monitor_position.y,
+            width: monitor_size.width,
+            height: monitor_size.height,
+        },
+    );
+
+    window
+        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            centered.x, position.y,
+        )))
+        .map_err(|error| error.to_string())?;
+    println!(
+        "[AMDL][窗口] 已将歌词面板水平居中: 显示器 x={} 宽度={}，窗口 x={} 宽度={}",
+        monitor_position.x, monitor_size.width, centered.x, size.width
+    );
+    Ok(())
 }
 
 fn start_window_bounds_writer(
@@ -958,12 +1042,24 @@ pub fn run() {
                 true,
                 None::<&str>,
             )?;
+            let center_position_item = MenuItem::with_id(
+                app,
+                "center-window-horizontally",
+                "居中歌词面板",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "退出 AMDL", true, None::<&str>)?;
+            #[cfg(windows)]
+            let taskbar_menu = taskbar::initialize(app.handle())?;
             let menu = Menu::with_items(
                 app,
                 &[
                     &lock_item,
                     &topmost_item,
+                    #[cfg(windows)]
+                    &taskbar_menu,
+                    &center_position_item,
                     &reset_position_item,
                     &show_main_interface_item,
                     &settings_item,
@@ -994,6 +1090,12 @@ pub fn run() {
             let menu_app = app.handle().clone();
             let menu_lock_item = lock_item.clone();
             app.on_menu_event(move |_app, event| match event.id().as_ref() {
+                #[cfg(windows)]
+                "taskbar" => {
+                    if let Err(e) = taskbar::toggle(&menu_app) {
+                        eprintln!("[任务栏] {e}");
+                    }
+                }
                 "lock" => {
                     let checked = menu_lock_item.is_checked().unwrap_or(false);
                     let state = menu_app.state::<WindowLockState>();
@@ -1021,6 +1123,11 @@ pub fn run() {
                 "reset-window-bounds" => {
                     if let Err(error) = reset_lyrics_window_bounds(&menu_app) {
                         eprintln!("[AMDL][托盘] 重置歌词面板位置失败: {error}");
+                    }
+                }
+                "center-window-horizontally" => {
+                    if let Err(error) = center_lyrics_window_horizontally(&menu_app) {
+                        eprintln!("[AMDL][托盘] 居中歌词面板失败: {error}");
                     }
                 }
                 "settings" => {
@@ -1119,9 +1226,17 @@ pub fn run() {
             }
             window_stack::initialize(app.handle())?;
             shortcuts::initialize(app.handle());
+            #[cfg(windows)]
+            taskbar::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(windows)]
+            taskbar::taskbar_view,
+            #[cfg(windows)]
+            taskbar::taskbar_status,
+            #[cfg(windows)]
+            taskbar::save_taskbar,
             media::smtc::get_media_snapshot,
             media::smtc::play_pause,
             media::smtc::next_track,

@@ -5,6 +5,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 export const SHORTCUT_ACTIONS = [
   ['toggleVisibility', '显示/隐藏歌词面板', 'Ctrl+Alt+L'],
   ['toggleLock', '锁定/解锁面板', 'Ctrl+Alt+K'],
+  ['toggleTaskbar', '切换任务栏歌词', 'Ctrl+Alt+T'],
   ['lyricsEarlier', '歌词提前 500ms', ''], ['lyricsLater', '歌词延后 500ms', ''],
   ['toggleTranslation', '歌词翻译', ''], ['togglePronunciation', '歌词注音', ''],
   ['openSettings', '打开设置', ''], ['refetchLyrics', '重新获取歌词', ''],

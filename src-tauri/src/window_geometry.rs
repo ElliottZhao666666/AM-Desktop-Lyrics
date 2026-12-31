@@ -46,6 +46,18 @@ pub fn default_bounds(screen: Screen) -> LyricsWindowBounds {
     )
 }
 
+pub fn center_horizontally(
+    bounds: LyricsWindowBounds,
+    monitor: LyricsWindowBounds,
+) -> LyricsWindowBounds {
+    let centered_x =
+        i64::from(monitor.x) + (i64::from(monitor.width) - i64::from(bounds.width)) / 2;
+    LyricsWindowBounds {
+        x: centered_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        ..bounds
+    }
+}
+
 fn fit_to_screen(bounds: LyricsWindowBounds, screen: Screen) -> LyricsWindowBounds {
     let area = screen.bounds;
     let width = bounds
@@ -110,6 +122,47 @@ mod tests {
             (1200, 225, 680, 1055)
         );
     }
+
+    #[test]
+    fn center_horizontally_preserves_vertical_position_and_size_on_left_monitor() {
+        let bounds = LyricsWindowBounds {
+            x: 120,
+            y: 456,
+            width: 800,
+            height: 150,
+        };
+        let monitor = LyricsWindowBounds {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+
+        let centered = center_horizontally(bounds, monitor);
+        assert_eq!(
+            (centered.x, centered.y, centered.width, centered.height),
+            (-1360, 456, 800, 150)
+        );
+    }
+
+    #[test]
+    fn center_horizontally_rounds_odd_remaining_width_to_nearest_pixel() {
+        let bounds = LyricsWindowBounds {
+            x: 0,
+            y: 200,
+            width: 800,
+            height: 150,
+        };
+        let monitor = LyricsWindowBounds {
+            x: -1601,
+            y: 0,
+            width: 1921,
+            height: 1080,
+        };
+
+        assert_eq!(center_horizontally(bounds, monitor).x, -1041);
+    }
+
     #[test]
     fn l_shaped_desktop_gap_is_not_a_monitor() {
         let screens = [

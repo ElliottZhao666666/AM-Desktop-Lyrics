@@ -104,7 +104,12 @@ export interface RuntimeLyricsTimeOffset {
   revision: number;
 }
 
-export interface AppSettings {
+export interface LyricsLayout {
+  lyricsAutoWrap: boolean;
+  lyricsDoubleLine: boolean;
+}
+
+export interface AppSettings extends LyricsLayout {
   autoConvertTraditionalToSimplified: boolean;
   localCacheLimit: number;
   lyricsMaxRetries: number;

@@ -1,12 +1,10 @@
 <template>
   <div class="amdl-lyric-group">
     <div ref="primary" class="amdl-primary-line">
-      <KaraokeLine v-if="line.words?.length" :line="line" :position-ms="positionMs" />
-      <div v-else class="amdl-lyric-line is-active">{{ line.text }}</div>
+      <LyricsRow :line="line" :end-ms="endMs" :position-ms="positionMs" :auto-wrap="autoWrap" :preview="preview" />
     </div>
-    <div v-if="auxiliary" class="amdl-auxiliary-layout" :data-mode="auxiliaryMode" :style="{ '--amdl-auxiliary-font-size': `${auxiliarySize}px` }">
-      <KaraokeLine v-if="pronunciationLine" :line="pronunciationLine" :position-ms="positionMs" />
-      <div v-else class="amdl-lyric-line">{{ auxiliary.text }}</div>
+    <div v-if="auxiliaryLine" class="amdl-auxiliary-layout" :data-mode="auxiliaryMode" :style="{ '--amdl-auxiliary-font-size': `${auxiliarySize}px` }">
+      <LyricsRow :line="auxiliaryLine" :end-ms="endMs" :position-ms="positionMs" :auto-wrap="autoWrap" auxiliary />
     </div>
   </div>
 </template>
@@ -15,19 +13,28 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import type { LyricLine, LyricsAuxiliaryMode } from '../types';
 import { auxiliaryFontSize, localizedLine } from '../localization';
-import KaraokeLine from './KaraokeLine.vue';
+import LyricsRow from './LyricsRow.vue';
 
-const props = defineProps<{ line: LyricLine; positionMs: number; auxiliaryMode: LyricsAuxiliaryMode }>();
+const props = defineProps<{
+  line: LyricLine;
+  endMs: number;
+  positionMs: number;
+  auxiliaryMode: LyricsAuxiliaryMode;
+  autoWrap: boolean;
+  preview: boolean;
+}>();
 const primary = ref<HTMLElement | null>(null);
 const auxiliarySize = ref(24);
 const auxiliary = computed(() => props.auxiliaryMode === 'translation'
   ? localizedLine(props.line.translations, true)
   : props.auxiliaryMode === 'pronunciation' ? localizedLine(props.line.pronunciations) : null);
-const pronunciationLine = computed<LyricLine | null>(() => {
+const auxiliaryLine = computed<LyricLine | null>(() => {
   const value = auxiliary.value;
-  if (props.auxiliaryMode !== 'pronunciation' || !value?.words?.length ||
-    !value.words.every(word => Number.isFinite(word.begin_ms) && Number.isFinite(word.end_ms) && word.end_ms > word.begin_ms)) return null;
-  return { begin_ms: props.line.begin_ms, end_ms: props.line.end_ms, text: value.text, words: value.words };
+  if (!value) return null;
+  const words = props.auxiliaryMode === 'pronunciation' && value.words?.length &&
+    value.words.every(word => Number.isFinite(word.begin_ms) && Number.isFinite(word.end_ms) && word.end_ms > word.begin_ms)
+    ? value.words : [];
+  return { begin_ms: props.line.begin_ms, end_ms: props.line.end_ms, text: value.text, words };
 });
 let resizeObserver: ResizeObserver | null = null;
 let themeObserver: MutationObserver | null = null;
@@ -53,5 +60,5 @@ onUnmounted(() => { active = false; resizeObserver?.disconnect(); themeObserver?
 .amdl-lyric-group { width: 100%; }
 .amdl-auxiliary-layout { margin-top: 2px; text-align: center; font-size: var(--amdl-auxiliary-font-size); line-height: 1.25; }
 .amdl-auxiliary-layout :deep(.amdl-lyric-line) { font-size: var(--amdl-auxiliary-font-size) !important; line-height: 1.25 !important; text-align: center !important; white-space: pre-wrap; overflow-wrap: anywhere; }
-.amdl-lyric-group + .amdl-lyric-group { margin-top: 4px; }
+:not(.alternating) > .amdl-lyric-group + .amdl-lyric-group { margin-top: 4px; }
 </style>

@@ -17,6 +17,14 @@
         <div class="setting-row"><div><strong>自动转换繁体歌词到简体</strong><p>显示歌词时自动转换为简体。</p></div><button class="switch" :class="{ on: settings.autoConvertTraditionalToSimplified }" role="switch" :aria-checked="settings.autoConvertTraditionalToSimplified" @click="settings.autoConvertTraditionalToSimplified = !settings.autoConvertTraditionalToSimplified"><span /></button></div>
         <div class="setting-row"><div><strong>保持歌词面板置顶</strong><p>让歌词面板保持在最前，锁定时解锁按钮显示在歌词上方。</p></div><button class="switch" :class="{ on: settings.lyricsWindowAlwaysOnTop }" role="switch" aria-label="保持歌词面板置顶" :aria-checked="settings.lyricsWindowAlwaysOnTop" @click="settings.lyricsWindowAlwaysOnTop = !settings.lyricsWindowAlwaysOnTop"><span /></button></div>
         <div class="setting-row">
+          <div><strong>歌词自动折行</strong><p>长句自动换行居中显示。关闭后，超出面板宽度的歌词会随播放进度横向滚动。</p></div>
+          <button class="switch" :class="{ on: settings.lyricsAutoWrap }" role="switch" aria-label="歌词自动折行" :aria-checked="settings.lyricsAutoWrap" @click="toggleLayout('wrap')"><span /></button>
+        </div>
+        <div class="setting-row" :class="{ 'layout-disabled': settings.lyricsAutoWrap }">
+          <div><strong>使用双行歌词</strong><p>关闭自动折行后可上下交替显示当前句和下一句。显示翻译或注音时暂停预览下一句。</p></div>
+          <button class="switch" :class="{ on: settings.lyricsDoubleLine }" role="switch" aria-label="使用双行歌词" :aria-checked="settings.lyricsDoubleLine" :disabled="settings.lyricsAutoWrap" @click="toggleLayout('double')"><span /></button>
+        </div>
+        <div class="setting-row">
           <div><strong>鼠标指针自动跟随上次点击的控制条按钮</strong><p>控制条重新排列时，指针跟随刚点击的按钮。主动移开鼠标即可停止跟随。</p></div>
           <button type="button" class="switch" :class="{ on: settings.followToolbarPointer }" role="switch" aria-label="鼠标指针自动跟随上次点击的控制条按钮" :aria-checked="!!settings.followToolbarPointer" @click="settings.followToolbarPointer = !settings.followToolbarPointer"><span /></button>
         </div>
@@ -74,6 +82,48 @@
         </div>
         <component :is="'style'">{{ settings.themeCss }}</component>
       </div>
+
+      <fieldset v-else-if="activeSection === 'taskbar'" class="settings-list bar-settings" :disabled="!available || savingBar">
+        <div class="setting-row">
+          <div><strong>启用任务栏歌词</strong><p>{{ barHint }}</p></div>
+          <button class="switch" role="switch" aria-label="启用任务栏歌词" :aria-checked="bar.enabled" :class="{ on: bar.enabled }" @click="changeBar({ enabled: !bar.enabled })"><span /></button>
+        </div>
+        <div class="setting-row">
+          <div><strong>显示器</strong><p>连接多台显示器并在 Windows 中开启“在所有显示器上显示任务栏”后可选，否则使用主显示器。</p></div>
+          <select class="preference-select" aria-label="显示器" :disabled="!environment.multiple" :value="selectedMonitor" @change="changeBar({ monitor: Number(($event.target as HTMLSelectElement).value) })">
+            <option :value="0">主显示器{{ environment.displays?.length ? '（' + environment.displays[0] + '）' : '' }}</option>
+            <option v-for="id in environment.displays?.slice(1)" :key="id" :value="id">显示器 {{ id }}</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>歌词位置</strong><p>任务图标居中时可选择左右两侧。图标靠左时，歌词固定在右侧。</p></div>
+          <select class="preference-select" aria-label="歌词位置" :disabled="!environment.centered" :value="environment.centered ? bar.side : 'right'" @change="changeBar({ side: ($event.target as HTMLSelectElement).value as TaskbarConfig['side'] })">
+            <option value="left">任务栏左侧</option><option value="right">任务栏右侧</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>歌词面板最大宽度</strong><p>自适应填满所选空位。空位不够时自动缩窄，低于 120 像素时暂用桌面歌词。</p></div>
+          <select class="preference-select" aria-label="歌词面板最大宽度" :value="bar.width" @change="changeBar({ width: Number(($event.target as HTMLSelectElement).value) })">
+            <option :value="0">自适应</option><option v-for="w in [160,200,230,260,300,360,420]" :key="w" :value="w">{{ w }} px</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>歌词样式</strong><p>根据任务栏底色选择文字颜色。跟随系统时使用 Windows 的系统主题。</p></div>
+          <select class="preference-select" aria-label="歌词样式" :value="bar.style" @change="changeBar({ style: ($event.target as HTMLSelectElement).value as TaskbarConfig['style'] })">
+            <option value="system">跟随系统主题</option><option value="dark">深色文字（浅色背景）</option><option value="light">浅色文字（深色背景）</option>
+          </select>
+        </div>
+        <div class="setting-row">
+          <div><strong>使用双行歌词</strong><p>交替预览下一句。关闭后只显示当前句。长句只横向滚动，翻译或注音占第二行。</p></div>
+          <button class="switch" role="switch" aria-label="任务栏使用双行歌词" :aria-checked="bar.doubleLine" :class="{ on: bar.doubleLine }" @click="changeBar({ doubleLine: !bar.doubleLine })"><span /></button>
+        </div>
+        <div v-for="row in alignments" :key="row.key" class="setting-row">
+          <div><strong>{{ row.title }}</strong><p>{{ row.description }}</p></div>
+          <select class="preference-select" :aria-label="row.title" :value="bar[row.key]" :disabled="row.key === 'panel' && !bar.width" @change="changeBar({ [row.key]: ($event.target as HTMLSelectElement).value })">
+            <option value="left">靠左</option><option value="center">居中</option><option value="right">靠右</option>
+          </select>
+        </div>
+      </fieldset>
 
       <ShortcutManager v-else-if="activeSection === 'shortcuts'" />
 
@@ -169,7 +219,7 @@
             <a href="https://www.ybjun.com" @click.prevent="openExternal('https://www.ybjun.com')">月半菌</a>
           </p>
           
-          <p class="about-license">© 2026 月半菌. All rights reserved.</p>
+          <p class="about-license">© 2026-2027 月半菌. All rights reserved.</p>
           <p class="about-license">本软件遵循 MIT 开源协议发布，详见 <a href="https://opensource.org/licenses/MIT" @click.prevent="openExternal('https://opensource.org/licenses/MIT')">LICENSE</a>。</p>
           <!-- 外部链接与操作区 -->
           <div class="about-links">
@@ -194,14 +244,14 @@
 <script setup lang="ts">
 import { computed, customRef, onMounted, onUnmounted, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
-import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { emitTo, listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { message as showMessage, open, save } from '@tauri-apps/plugin-dialog';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { ask } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { relaunch } from '@tauri-apps/plugin-process';
 import { check, type Update } from '@tauri-apps/plugin-updater';
-import { Keyboard, Check, CloudDownload, Database, FileText, FolderOpen, Info, Palette, RefreshCw, Save, Search, Settings2, Globe, GitBranch } from '@lucide/vue';
+import { PanelBottom, Keyboard, Check, CloudDownload, Database, FileText, FolderOpen, Info, Palette, RefreshCw, Save, Search, Settings2, Globe, GitBranch } from '@lucide/vue';
 import type { AppConfig, AppSettings, DeveloperTokenExpiry, LyricsRefetchSource, MediaSnapshotPayload, MediaStatePayload, QqLyricsPreview, QqSongCandidate, RuntimeLyricsTimeOffset, ThemeFile, TrackIdentity } from '../types';
 import { buildThemeCss, cloneEditor, mergeThemeCss, restoreThemeEditor, DEFAULT_EDITOR, DEFAULT_THEME_CSS, PRESETS, type ThemeEditor } from '../theme';
 import TextStyleEditor from './TextStyleEditor.vue';
@@ -210,9 +260,41 @@ import LyricsRefreshButton from './LyricsRefreshButton.vue';
 import ShortcutManager from './ShortcutManager.vue';
 import appIcon from '../../app-icon.png';
 
+import { defaultTaskbar, type TaskbarConfig } from '../taskbar';
+const bar = ref(defaultTaskbar());
+const savingBar = ref(false);
+const environment = ref({ supported: false, horizontal: true, centered: true, auto_hide: false, multiple: false, displays: [] as number[] });
+const selectedMonitor = computed(() => environment.value.multiple && environment.value.displays.slice(1).includes(bar.value.monitor) ? bar.value.monitor : 0);
+const available = computed(() => environment.value.supported && environment.value.horizontal && !environment.value.auto_hide);
+const barHint = computed(() => environment.value.auto_hide
+  ? '任务栏歌词已停用。请先在 Windows 任务栏行为中关闭“自动隐藏任务栏”。'
+  : !environment.value.supported
+  ? '仅支持 Windows 11 新版资源管理器的顶部或底部任务栏。当前未识别到兼容的任务栏。'
+  : !environment.value.horizontal ? '请先在 Windows 任务栏设置中将任务栏移至屏幕顶部或底部。'
+  : '仅支持 Windows 11 新版任务栏的顶部或底部。更改自动保存，悬停歌词可打开控制条。');
+const alignments = [
+  { key: 'panel', title: '面板在空位中的位置', description: '固定宽度小于任务栏空位时，选择将整个面板放在哪里。' },
+  { key: 'block', title: '整组歌词在面板中的位置', description: '以最长的一行为准，将歌词和翻译作为一个整体在面板内移动。' },
+  { key: 'lines', title: '多行文字对齐方式', description: '两行长度不同时，选择较短的一行与较长的一行如何对齐。' },
+] as const;
+async function changeBar(patch: Partial<TaskbarConfig>) {
+  savingBar.value = true;
+  try { await invoke('save_taskbar', { config: { ...bar.value, ...patch } }); }
+  catch (error) { message.value = String(error); }
+  finally { savingBar.value = false; }
+}
+const barEvents: UnlistenFn[] = [];
+onMounted(async () => {
+  barEvents.push(await listen<TaskbarConfig>('taskbar-config', e => { bar.value = e.payload; }));
+  barEvents.push(await listen<typeof environment.value>('taskbar-environment', e => { environment.value = e.payload; }));
+  const status = await invoke<[TaskbarConfig, typeof environment.value]>('taskbar_status').catch(() => null);
+  if (status) [bar.value, environment.value] = status;
+});
+onUnmounted(() => barEvents.forEach(stop => stop()));
+
 const appVersion = __APP_VERSION__;
 
-const sections = [{ id: 'general', label: '通用', icon: Settings2 }, { id: 'appearance', label: '外观', icon: Palette }, { id: 'lyricsMatch', label: '匹配歌词', icon: Search }, { id: 'lyricsSources', label: '歌词渠道', icon: CloudDownload }, { id: 'lyricsPool', label: '歌词池管理', icon: Database }, { id: 'shortcuts', label: '快捷键', icon: Keyboard }, { id: 'logs', label: '日志', icon: FileText }, { id: 'about', label: '关于', icon: Info }] as const;
+const sections = [{ id: 'general', label: '通用', icon: Settings2 }, { id: 'appearance', label: '外观', icon: Palette }, { id: 'taskbar', label: '任务栏歌词', icon: PanelBottom }, { id: 'lyricsMatch', label: '匹配歌词', icon: Search }, { id: 'lyricsSources', label: '歌词渠道', icon: CloudDownload }, { id: 'lyricsPool', label: '歌词池管理', icon: Database }, { id: 'shortcuts', label: '快捷键', icon: Keyboard }, { id: 'logs', label: '日志', icon: FileText }, { id: 'about', label: '关于', icon: Info }] as const;
 const activeSection = ref<typeof sections[number]['id']>('general');
 const settings = ref<AppSettings>({
   autoConvertTraditionalToSimplified: true,
@@ -224,6 +306,8 @@ const settings = ref<AppSettings>({
   lyricsTimeOffsetMs: 0,
   rememberLyricsWindowBounds: false,
   lyricsWindowAlwaysOnTop: true,
+  lyricsAutoWrap: true,
+  lyricsDoubleLine: false,
   followToolbarPointer: true,
   lyricsWindowBounds: null,
 });
@@ -344,6 +428,8 @@ async function reloadSettings() {
     if (loadedSettings.status === 'fulfilled') {
       const latestTopmost = settings.value.lyricsWindowAlwaysOnTop;
       settings.value = loadedSettings.value;
+      settings.value.lyricsAutoWrap ??= true;
+      settings.value.lyricsDoubleLine = !settings.value.lyricsAutoWrap && !!settings.value.lyricsDoubleLine;
       if (topmostEventVersion !== initialTopmostVersion) settings.value.lyricsWindowAlwaysOnTop = latestTopmost;
       lyricsOffsetInput.value = String(loadedSettings.value.lyricsTimeOffsetMs);
     } else message.value = String(loadedSettings.reason);
@@ -533,6 +619,23 @@ async function openLogDirectory() {
     message.value = String(error);
   }
 }
+function previewLayout() {
+  const { lyricsAutoWrap, lyricsDoubleLine } = settings.value;
+  void emitTo('main', 'lyrics-layout-preview', { lyricsAutoWrap, lyricsDoubleLine })
+    .catch(error => { message.value = String(error); });
+}
+
+function toggleLayout(option: 'wrap' | 'double') {
+  const current = settings.value;
+  if (option === 'wrap') {
+    current.lyricsAutoWrap = !current.lyricsAutoWrap;
+    current.lyricsDoubleLine = false;
+  } else if (!current.lyricsAutoWrap) {
+    current.lyricsDoubleLine = !current.lyricsDoubleLine;
+  }
+  previewLayout();
+}
+
 async function saveSettings() {
   settings.value.localCacheLimit = Math.max(1, Math.min(50, Math.round(settings.value.localCacheLimit || 10)));
   const rawLyricsTimeOffset: unknown = settings.value.lyricsTimeOffsetMs;
@@ -556,7 +659,10 @@ async function discardEdits() {
     applyLyricsTimeOffset(await invoke<RuntimeLyricsTimeOffset>('set_runtime_lyrics_time_offset', { offsetMs: offsetBeforeEdit, expectedRevision: lastOwnOffsetRevision }));
   }
   offsetBeforeEdit = null;
-  if (savedSettings) settings.value = JSON.parse(JSON.stringify(savedSettings));
+  if (savedSettings) {
+    settings.value = JSON.parse(JSON.stringify(savedSettings));
+    previewLayout();
+  }
   if (savedConfig) config.value = JSON.parse(JSON.stringify(savedConfig));
   if (latestLyricsTimeOffset.revision >= 0) applyLyricsTimeOffset(latestLyricsTimeOffset);
   hydrateTheme();
@@ -606,11 +712,18 @@ async function checkForUpdates() {
 </script>
 
 <style scoped>
+.bar-settings { min-width: 0; margin: 0; border: 0; }
+.bar-settings:disabled .setting-row { opacity: .6; }
+.bar-settings select:disabled { opacity: .55; cursor: not-allowed; }
+.bar-settings .setting-row p { max-width: 540px; }
+
 .settings-shell { width: 100vw; height: 100vh; display: flex; overflow: hidden; color: #24242a; background: #f4f4f6; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; }
 .settings-sidebar { width: 176px; flex: 0 0 176px; padding: 28px 14px; box-sizing: border-box; background: #e9e9ed; border-right: 1px solid #d8d8dd; }.brand-mark { display: flex; align-items: center; gap: 9px; margin: 0 14px 30px; font-size: 18px; font-weight: 750; color: #d9428b; }.brand-mark img { width: 28px; height: 28px; border-radius: 7px; }.nav-item { width: 100%; height: 42px; display: flex; align-items: center; gap: 11px; border: 0; border-radius: 7px; padding: 0 13px; color: #55555e; background: transparent; font-size: 14px; cursor: pointer; }.nav-item:hover { background: #dedee4; }.nav-item.active { color: #bd2c76; background: #fff; box-shadow: 0 1px 3px #00000012; font-weight: 650; }
 .settings-content { min-width: 0; flex: 1; padding: 28px 34px 22px; box-sizing: border-box; display: flex; flex-direction: column; }.settings-header { padding-bottom: 18px; border-bottom: 1px solid #dedee3; }.eyebrow { margin: 0 0 5px; color: #c13a7c; font-size: 11px; font-weight: 700; }.settings-header h1 { margin: 0; font-size: 22px; }.settings-list { padding-top: 8px; }.setting-row { min-height: 76px; display: flex; align-items: center; justify-content: space-between; gap: 20px; border-bottom: 1px solid #e1e1e5; }.setting-row strong { font-size: 14px; }.setting-row p { margin: 6px 0 0; color: #85858e; font-size: 12px; }.switch { width: 38px; height: 22px; padding: 2px; border: 0; border-radius: 12px; background: #c6c6cc; cursor: pointer; }.switch span { display: block; width: 18px; height: 18px; border-radius: 50%; background: white; transition: transform .18s; }.switch.on { background: #d53e8b; }.switch.on span { transform: translateX(16px); }
 .sources-workspace { flex: 1; min-height: 0; overflow-y: auto; padding-top: 14px; }.sources-intro strong { font-size: 15px; }.sources-intro p, .token-panel p { margin: 6px 0 14px; color: #85858e; font-size: 12px; }.source-list { display: grid; gap: 8px; }.source-card { min-height: 62px; display: flex; align-items: center; gap: 13px; padding: 0 14px; background: #fff; border: 1px solid #e0e0e5; border-radius: 8px; }.source-card.disabled { opacity: .55; }.source-order { width: 25px; height: 25px; display: grid; place-items: center; border-radius: 50%; color: #bd2c76; background: #f9e5f0; font-size: 12px; font-weight: 700; }.source-info { flex: 1; min-width: 0; }.source-info strong { font-size: 13px; }.source-info p { margin: 4px 0 0; color: #85858e; font-size: 11px; }.source-card .text-command { margin-right: 8px; }.token-panel { display: grid; gap: 10px; margin-top: 14px; padding: 16px; background: #fff; border: 1px solid #dedee3; border-radius: 8px; }.token-panel label { display: grid; gap: 5px; color: #777780; font-size: 11px; }.token-panel input { height: 32px; box-sizing: border-box; padding: 0 8px; border: 1px solid #cfcfd5; border-radius: 4px; }.token-panel .text-command { justify-self: start; padding: 0; }.token-panel p { margin: 0; }
 .settings-list { flex: 1; min-height: 0; overflow-y: auto; }
+.layout-disabled > div, .switch:disabled { opacity: .55; }
+.switch:disabled { cursor: not-allowed; }
 .preference-select { width: 250px; max-width: 48%; padding: 8px; border: 1px solid #cfcfd5; border-radius: 5px; background: #fff; color: #55555e; font-size: 12px; }
 .settings-header, .settings-footer { flex-shrink: 0; }
 .token-expiry-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
